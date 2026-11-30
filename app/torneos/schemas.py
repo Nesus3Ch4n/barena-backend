@@ -85,6 +85,7 @@ class ComunicarIn(BaseModel):
     destino: str = Field(default="atletas", pattern="^(atletas|jueces|todos)$")
     titulo: str = Field(min_length=2, max_length=120)
     mensaje: str = Field(default="", max_length=2000)
+    idempotencia_key: Optional[str] = Field(default=None, max_length=120)
 
 class PuntosClasificacionIn(BaseModel):
     ganado: int = Field(default=3, ge=0, le=100)

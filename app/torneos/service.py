@@ -920,10 +920,9 @@ async def get_deportistas(db: AsyncSession, torneo_id: str, user_id: str, is_sup
                           "telefono": tels.get(a.user_id)})
     return {"filas": filas, "total": len(filas)}
 
-async def comunicar(db: AsyncSession, torneo_id: str, user_id: str, is_super: bool, is_org: bool, destino: str, titulo: str, mensaje: str) -> dict:
+async def comunicar(db: AsyncSession, torneo_id: str, user_id: str, is_super: bool, is_org: bool, destino: str, titulo: str, mensaje: str, idempotencia_key: str = None) -> dict:
     """Broadcast de comunicado a atletas/jueces del torneo via notificaciones in-app (tope 200)."""
     from sqlalchemy import text
-    from app.notificaciones.router import crear_notificacion
     await _torneo_para_jueces(db, torneo_id, user_id, is_super, is_org)
     if destino not in ("atletas", "jueces", "todos"):
         raise AppError(400, "DESTINO_INVALIDO", "destino debe ser atletas, jueces o todos")
@@ -942,9 +941,14 @@ async def comunicar(db: AsyncSession, torneo_id: str, user_id: str, is_super: bo
         uids |= {str(r[0]) for r in res.fetchall()}
     uids.discard(str(user_id))
     total = len(uids)
+    publicacion_id = idempotencia_key or str(uuid.uuid4())
+    fecha = datetime.now(timezone.utc).isoformat()
     if total == 0:
-        return {"destino": destino, "enviadas": 0, "titulo": titulo, "mensaje": mensaje}
-    for uid in list(uids)[:200]:
-        await crear_notificacion(db, uid, "comunicado", titulo, mensaje)
-    await db.flush()
-    return {"destino": destino, "enviadas": min(total, 200), "titulo": titulo, "mensaje": mensaje}
+        return {"destino": destino, "enviadas": 0, "titulo": titulo, "mensaje": mensaje, "publicacion_id": publicacion_id}
+    try:
+        from app.notificaciones.service import notificar_comunicado
+        await notificar_comunicado(torneo_id, destino, titulo, mensaje, list(uids)[:200], publicacion_id, fecha)
+    except Exception:
+        import logging
+        logging.getLogger("servetrack.notificaciones").warning("comunicado no emitido torneo=%s", torneo_id, exc_info=True)
+    return {"destino": destino, "enviadas": min(total, 200), "titulo": titulo, "mensaje": mensaje, "publicacion_id": publicacion_id}

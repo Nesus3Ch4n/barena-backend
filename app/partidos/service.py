@@ -1,4 +1,5 @@
 import itertools, math, random
+from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete, desc, or_, func, text
 from app.partidos.models import Partido, SetPartido, PartidoEvento
@@ -820,12 +821,46 @@ async def programar_partido(db: AsyncSession, partido_id: str, cancha: str = Non
         raise AppError(400, "PARTIDO_YA_FINALIZADO", "No se puede reprogramar un partido finalizado - solo organizador")
     if cancha is not None and len(cancha) > 50:
         raise AppError(400, "CANCHA_TOO_LONG", "Cancha máx 50 caracteres")
+    if getattr(partido, "resultado_tipo", None) == "cancelado":
+        raise AppError(400, "PARTIDO_CANCELADO", "No se puede reprogramar un partido cancelado")
+    antes = {"cancha": partido.cancha, "fecha_hora": partido.fecha_hora,
+             "arbitro_id": partido.arbitro_id, "equipo_local_id": partido.equipo_local_id,
+             "equipo_visit_id": partido.equipo_visit_id}
     if cancha is not None:
         partido.cancha = cancha
     if fecha_hora is not None:
         partido.fecha_hora = fecha_hora
     await db.flush()
+    await _emitir_cambio_partido(db, partido, antes)
     return partido
+
+
+async def _emitir_cambio_partido(db, partido, antes: dict = None, cambios: dict = None,
+                                 detalle: dict = None, forzar_evento: str = None) -> None:
+    """Notificación best-effort; nunca altera el resultado de la operación."""
+    try:
+        from app.notificaciones.service import (
+            contexto_partido, notificar_partido, calcular_cambios,
+        )
+        ctx = await contexto_partido(db, partido)
+        if not ctx.get("partido_id"):
+            return
+        if cambios is None:
+            cambios = {} if antes is None else calcular_cambios(antes, ctx["campos"])
+        if not cambios and not forzar_evento:
+            return
+        if forzar_evento:
+            evento = forzar_evento
+        elif antes is not None and (antes.get("cancha") or antes.get("fecha_hora")):
+            evento = "match.updated"
+        else:
+            evento = "match.scheduled"
+        await notificar_partido(ctx, evento, cambios, detalle)
+    except Exception:
+        import logging
+        logging.getLogger("servetrack.notificaciones").warning(
+            "notificación de partido no emitida partido=%s", getattr(partido, "id", None), exc_info=True
+        )
 
 async def registrar_resultado(db: AsyncSession, partido_id: str, sets: list, is_organizador: bool = False, tarjetas: dict = None) -> Partido:
     res = await db.execute(select(Partido).where(Partido.id == partido_id))
@@ -1054,6 +1089,8 @@ async def crear_partido_manual(db: AsyncSession, data: dict) -> Partido:
     )
     db.add(p)
     await db.flush()
+    if data.get("cancha") or data.get("fecha_hora"):
+        await _emitir_cambio_partido(db, p)
     return p
 
 async def _asignar_arbitro(db: AsyncSession, partido: Partido, arbitro_id: str) -> None:
@@ -1061,7 +1098,6 @@ async def _asignar_arbitro(db: AsyncSession, partido: Partido, arbitro_id: str) 
     from app.auth.models import User
     from app.auth.service import get_roles_for_user
     from app.torneos.models import Categoria, Rama, TorneoJuez
-    from app.notificaciones.router import crear_notificacion
     res = await db.execute(select(User).where(User.id == arbitro_id))
     if not res.scalar_one_or_none():
         raise NotFound("USER_NOT_FOUND", "Juez no existe", {"id": arbitro_id})
@@ -1078,11 +1114,16 @@ async def _asignar_arbitro(db: AsyncSession, partido: Partido, arbitro_id: str) 
     partido.arbitro_id = arbitro_id
     await db.flush()
     if str(anterior or "") != str(arbitro_id):
-        res4 = await db.execute(select(Categoria).where(Categoria.id == partido.categoria_id))
-        cat = res4.scalar_one_or_none()
-        await crear_notificacion(db, str(arbitro_id), "asignacion",
-                                 f"Te asignaron un partido ({FASE_LABEL_NICE.get(partido.fase, partido.fase)})",
-                                 f"Categoría: {cat.nombre if cat else ''}", partido.id)
+        # Conserva el aviso histórico al juez; ahora con contexto y best-effort.
+        try:
+            from app.notificaciones.service import contexto_partido, notificar_juez
+            await notificar_juez(
+                await contexto_partido(db, partido), str(arbitro_id),
+                FASE_LABEL_NICE.get(partido.fase, partido.fase),
+            )
+        except Exception:
+            import logging
+            logging.getLogger("servetrack.notificaciones").warning("aviso a juez no emitido partido=%s", partido.id, exc_info=True)
 
 FASE_LABEL_NICE = {"grupos": "Fase de grupos", "cuartos": "Cuartos", "semi": "Semifinal", "final": "Final", "tercer_puesto": "Tercer puesto"}
 
@@ -1093,6 +1134,12 @@ async def actualizar_partido(db: AsyncSession, partido_id: str, data: dict, is_o
         raise NotFound("PARTIDO_NOT_FOUND", "Partido no existe", {"id": partido_id})
     if partido.estado == "finalizado" and not is_organizador:
         raise AppError(400, "PARTIDO_FINALIZADO", "No se puede editar un partido finalizado - solo organizador")
+    if getattr(partido, "resultado_tipo", None) == "cancelado":
+        raise AppError(400, "PARTIDO_CANCELADO", "No se puede editar un partido cancelado")
+    antes = {k: getattr(partido, k) for k in (
+        "equipo_local_id", "equipo_visit_id", "cancha", "fecha_hora", "arbitro_id",
+        "estado", "resultado_tipo",
+    )}
     for k in ["grupo_id", "fase", "llave", "equipo_local_id", "equipo_visit_id", "cancha", "fecha_hora", "bracket_tipo", "arbitro_id"]:
         if k in data and data[k] is not None:
             if k == "arbitro_id":
@@ -1107,6 +1154,7 @@ async def actualizar_partido(db: AsyncSession, partido_id: str, data: dict, is_o
             if not r.scalar_one_or_none():
                 raise BadRequest("EQUIPO_INVALIDO", "Equipo no pertenece a la categoria")
     await db.flush()
+    await _emitir_cambio_partido(db, partido, antes)
     return partido
 
 async def eliminar_partido(db: AsyncSession, partido_id: str, is_organizador: bool = False):
@@ -1118,6 +1166,59 @@ async def eliminar_partido(db: AsyncSession, partido_id: str, is_organizador: bo
         raise AppError(400, "PARTIDO_FINALIZADO", "No se puede eliminar un partido finalizado - solo organizador")
     await db.delete(partido)
     await db.flush()
+
+
+async def registrar_walkover(db: AsyncSession, partido_id: str, equipo_no_presentado_id: str,
+                             confirmado: bool = False, observaciones: str = None) -> Partido:
+    """W confirmado: define ganador sin sets. Nunca reprograma otras canchas."""
+    if not confirmado:
+        raise AppError(400, "W_REQUIERE_CONFIRMACION", "Confirma el registro del W")
+    res = await db.execute(select(Partido).where(Partido.id == partido_id))
+    partido = res.scalar_one_or_none()
+    if not partido:
+        raise NotFound("PARTIDO_NOT_FOUND", "Partido no existe", {"id": partido_id})
+    actual = getattr(partido, "resultado_tipo", None)
+    if partido.estado == "finalizado" or actual:
+        raise AppError(400, "PARTIDO_YA_DEFINIDO", "El partido ya tiene resultado")
+    local, visit = str(partido.equipo_local_id or ""), str(partido.equipo_visit_id or "")
+    ausente = str(equipo_no_presentado_id)
+    if ausente not in (local, visit) or not local or not visit:
+        raise BadRequest("EQUIPO_W_INVALIDO", "La dupla no presentada debe participar en el partido")
+    beneficiado = visit if ausente == local else local
+    partido.resultado_tipo = "W"
+    partido.walkover_equipo_id = ausente
+    partido.ganador_id = beneficiado
+    partido.estado = "finalizado"
+    partido.finalizado_en = datetime.now(timezone.utc)
+    if observaciones:
+        partido.observaciones = ((partido.observaciones or "") + f"\nW: {observaciones}").strip()
+    await db.flush()
+    from app.notificaciones.service import contexto_partido
+    ctx = await contexto_partido(db, partido)
+    detalle = {
+        "dupla_no_presentada": ctx["visit"] if ausente == visit else ctx["local"],
+        "dupla_beneficiada": ctx["visit"] if beneficiado == visit else ctx["local"],
+        "resultado": "W",
+    }
+    await _emitir_cambio_partido(db, partido, forzar_evento="match.walkover.confirmed", detalle=detalle)
+    return partido
+
+
+async def cancelar_partido(db: AsyncSession, partido_id: str, motivo: str = None) -> Partido:
+    """Cancela sin borrar el registro. Mantiene estado finalizado para no romper CHECK heredado."""
+    res = await db.execute(select(Partido).where(Partido.id == partido_id))
+    partido = res.scalar_one_or_none()
+    if not partido:
+        raise NotFound("PARTIDO_NOT_FOUND", "Partido no existe", {"id": partido_id})
+    if partido.estado == "finalizado" or getattr(partido, "resultado_tipo", None):
+        raise AppError(400, "PARTIDO_YA_DEFINIDO", "El partido ya tiene resultado")
+    partido.resultado_tipo = "cancelado"
+    partido.estado = "finalizado"
+    partido.finalizado_en = datetime.now(timezone.utc)
+    partido.observaciones = ((partido.observaciones or "") + f"\nCancelado: {motivo or 'sin motivo'}").strip()
+    await db.flush()
+    await _emitir_cambio_partido(db, partido, forzar_evento="match.cancelled", detalle={"motivo": motivo})
+    return partido
 
 
 # ============================================================

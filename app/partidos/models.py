@@ -31,6 +31,8 @@ class Partido(Base):
     iniciado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     iniciado_por: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     finalizado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    resultado_tipo: Mapped[str] = mapped_column(String(20), nullable=True)
+    walkover_equipo_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("equipos.id", ondelete="SET NULL"), nullable=True)
     tarjetas_amarillas_local: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     tarjetas_rojas_local: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     tarjetas_amarillas_visit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

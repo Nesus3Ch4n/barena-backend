@@ -102,9 +102,18 @@ async def aprobar_equipo(db: AsyncSession, equipo_id: str, grupo_id: str = None,
         equipo.grupo_id = grupo_id
     if seed is not None:
         equipo.seed = seed
+    estado_anterior = equipo.estado
     equipo.estado = "aprobado"
     await db.flush()
     await recalc_rankings_equipo(db, equipo.categoria_id, [equipo.grupo_id])
+    if estado_anterior != "aprobado":
+        # emisión best-effort: una falla de notificación no deshace la aprobación
+        try:
+            from app.notificaciones.service import contexto_equipo, notificar_bienvenida
+            await notificar_bienvenida(await contexto_equipo(db, equipo.id))
+        except Exception:
+            import logging
+            logging.getLogger("servetrack.notificaciones").warning("bienvenida no emitida equipo=%s", equipo.id, exc_info=True)
     return equipo
 
 async def rechazar_equipo(db: AsyncSession, equipo_id: str):

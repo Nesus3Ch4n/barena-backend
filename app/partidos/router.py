@@ -7,8 +7,8 @@ from app.shared.database import get_db
 from app.shared.security import get_current_user, require_roles
 from app.shared.errors import AppError, NotFound, Forbidden
 from app.partidos.models import Partido
-from app.partidos.schemas import GenerarFixtureIn, AvanzarIn, IniciarIn, GrupoUpdate, PartidoCreate, PartidoUpdate, ProgramarIn, ResultadoIn, LiveEventoIn
-from app.partidos.service import actualizar_grupo, crear_partido_manual, actualizar_partido, eliminar_grupo, eliminar_partido, generar_fixture, generar_bracket_desde_ranking, programar_partido, registrar_resultado, list_partidos, list_partidos_detalle, list_mis_partidos, get_partido, live_snapshot, live_evento, live_undo, iniciar_partido, finalizar_partido, borrar_partidos_fase_grupos, borrar_partidos_bracket, limpiar_resultados_fase_grupos, sincronizar_categoria, verify_juez_partido
+from app.partidos.schemas import GenerarFixtureIn, AvanzarIn, IniciarIn, GrupoUpdate, PartidoCreate, PartidoUpdate, ProgramarIn, ResultadoIn, LiveEventoIn, WalkoverIn, CancelarIn
+from app.partidos.service import actualizar_grupo, crear_partido_manual, actualizar_partido, eliminar_grupo, eliminar_partido, generar_fixture, generar_bracket_desde_ranking, programar_partido, registrar_resultado, list_partidos, list_partidos_detalle, list_mis_partidos, get_partido, live_snapshot, live_evento, live_undo, iniciar_partido, finalizar_partido, borrar_partidos_fase_grupos, borrar_partidos_bracket, limpiar_resultados_fase_grupos, sincronizar_categoria, verify_juez_partido, registrar_walkover, cancelar_partido
 
 router = APIRouter(prefix="/partidos", tags=["partidos"])
 torneo_partidos_router = APIRouter(prefix="/torneos/{torneo_id}/partidos", tags=["partidos"])
@@ -117,6 +117,18 @@ async def programar(partido_id: str, body: ProgramarIn, request: Request, user=D
     is_org = "organizador" in getattr(request.state, "roles", []) or "super_admin" in getattr(request.state, "roles", [])
     partido = await programar_partido(db, partido_id, body.cancha, body.fecha_hora, is_organizador=is_org)
     return {"success": True, "data": {"id": partido.id, "cancha": partido.cancha, "fecha_hora": partido.fecha_hora.isoformat() if partido.fecha_hora else None}, "error": None}
+
+@router.post("/{partido_id}/walkover", response_model=dict)
+async def walkover(partido_id: str, body: WalkoverIn, request: Request, user=Depends(require_roles("organizador", "super_admin")), db: AsyncSession = Depends(get_db)):
+    await verify_juez_partido(db, partido_id, user.id, getattr(request.state, "roles", []))
+    partido = await registrar_walkover(db, partido_id, body.equipo_no_presentado_id, body.confirmado, body.observaciones)
+    return {"success": True, "data": {"id": partido.id, "estado": partido.estado, "ganador_id": partido.ganador_id, "resultado_tipo": partido.resultado_tipo}, "error": None}
+
+@router.post("/{partido_id}/cancelar", response_model=dict)
+async def cancelar(partido_id: str, body: CancelarIn, request: Request, user=Depends(require_roles("organizador", "super_admin")), db: AsyncSession = Depends(get_db)):
+    await verify_juez_partido(db, partido_id, user.id, getattr(request.state, "roles", []))
+    partido = await cancelar_partido(db, partido_id, body.motivo)
+    return {"success": True, "data": {"id": partido.id, "estado": partido.estado, "resultado_tipo": partido.resultado_tipo}, "error": None}
 
 @router.post("/{partido_id}/resultado", response_model=dict)
 async def resultado(partido_id: str, body: ResultadoIn, request: Request, user=Depends(require_roles("juez_anotador", "organizador", "super_admin")), db: AsyncSession = Depends(get_db)):

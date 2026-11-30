@@ -26,6 +26,14 @@ class ProgramarIn(BaseModel):
     cancha: Optional[str] = Field(None, max_length=50)
     fecha_hora: Optional[datetime] = None
 
+class WalkoverIn(BaseModel):
+    equipo_no_presentado_id: str = Field(min_length=36)
+    confirmado: bool = False
+    observaciones: Optional[str] = Field(default=None, max_length=500)
+
+class CancelarIn(BaseModel):
+    motivo: Optional[str] = Field(default=None, max_length=300)
+
 class SetIn(BaseModel):
     numero_set: int = Field(ge=1, le=5)
     pts_local: int = Field(ge=0)
