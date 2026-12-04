@@ -184,7 +184,7 @@ async def _contexto_categoria(db: AsyncSession, categoria: Categoria) -> dict:
         select(Partido).where(Partido.categoria_id == categoria.id, Partido.estado == "finalizado")
     )).scalars().all()
     pendientes = (await db.execute(
-        select(Partido).where(Partido.categoria_id == categoria.id, Partido.estado.in_(("pendiente", "en_curso")))
+        select(Partido).where(Partido.categoria_id == categoria.id, Partido.estado == "pendiente")
     )).scalars().all()
     sets_por_partido: dict[str, list[SetPartido]] = {}
     ids = [p.id for p in list(finalizados) + list(pendientes)]
