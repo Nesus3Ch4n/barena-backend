@@ -175,7 +175,7 @@ async def responder(pregunta: str, contexto: str) -> str:
     if not api_key:
         raise AppError(503, "CHAT_NO_CONFIGURADO",
                        "El chat IA no esta configurado: falta GEMINI_API_KEY en el servidor")
-    modelo = os.getenv("GEMINI_MODEL") or "gemini-2.5-flash"
+    modelo = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
     cuerpo = {
         "systemInstruction": {"parts": [{"text": SISTEMA}]},
         "contents": [{"role": "user", "parts": [{"text": (
