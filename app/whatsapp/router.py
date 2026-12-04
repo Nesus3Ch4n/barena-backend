@@ -44,10 +44,13 @@ async def procesar_outbox(
 async def procesar_cron(
     limite: int = Query(default=10, ge=1, le=25),
     x_whatsapp_secret: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
 ):
     esperado = os.getenv("WHATSAPP_CRON_SECRET")
     if not esperado:
         raise AppError(503, "CRON_NO_CONFIGURADO", "Falta WHATSAPP_CRON_SECRET en el servidor")
-    if not x_whatsapp_secret or not hmac.compare_digest(x_whatsapp_secret, esperado):
+    bearer = authorization.removeprefix("Bearer ").strip() if authorization else None
+    token = x_whatsapp_secret or bearer
+    if not token or not hmac.compare_digest(token, esperado):
         raise Forbidden("Secreto de cron invalido")
     return {"success": True, "data": await service.procesar(limite), "error": None}
