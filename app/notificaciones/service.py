@@ -107,12 +107,20 @@ async def emitir(user_id, evento_id, tipo, titulo, cuerpo=None, *, partido_id=No
                 importante=bool(importante),
             ))
             await sesion.commit()
-            return True
     except IntegrityError:
         return False
     except Exception:
         log.warning("notificación no entregada user=%s evento=%s", user_id, evento_id, exc_info=True)
         return False
+    try:
+        from app.whatsapp.service import encolar
+        await encolar(
+            user_id, evento_id, tipo, titulo, cuerpo,
+            metadata=metadata, partido_id=partido_id, torneo_id=torneo_id,
+        )
+    except Exception:
+        log.warning("whatsapp no encolado user=%s evento=%s", user_id, evento_id, exc_info=True)
+    return True
 
 
 async def emitir_para(user_ids, evento_id, tipo, titulo, cuerpo=None, **kwargs) -> int:
