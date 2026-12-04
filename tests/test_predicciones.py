@@ -99,5 +99,41 @@ class PrediccionesTest(unittest.TestCase):
         self.assertTrue(all(c["via"] == "directo" for c in clasificados))
 
 
+class ChatTest(unittest.IsolatedAsyncioTestCase):
+    def test_serializar_recorta_si_el_contexto_es_grande(self):
+        from app.predicciones import chat
+        contexto = {
+            "categorias": [{
+                "tabla_general": [{"equipo_nombre": "X" * 200}] * 50,
+                "tabla_grupos": [{"equipo_nombre": "Y" * 200}] * 50,
+                "proximos_partidos": [{"local": "Z" * 200}] * 50,
+            }],
+            "resultados_recientes": [{"local": "W" * 200}] * 50,
+        }
+        texto = chat._serializar(contexto, max_chars=500)
+        self.assertLessEqual(len(texto), 520)
+        self.assertIn("truncado", texto)
+
+    def test_contexto_no_expone_user_id(self):
+        from app.predicciones import chat
+        compacto = chat._compactar({
+            "torneo": {"nombre": "T"},
+            "contexto_usuario": {"user_id": "secreto", "equipos": [{"nombre": "Dupla"}]},
+            "categorias": [],
+        }, [])
+        self.assertNotIn("secreto", str(compacto))
+        self.assertEqual(compacto["tu_participacion"]["equipos"], ["Dupla"])
+
+    async def test_responder_sin_api_key_falla_503(self):
+        from unittest.mock import patch
+        from app.predicciones import chat
+        from app.shared.errors import AppError
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(AppError) as ctx:
+                await chat.responder("¿Quién gana?", "{}")
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.code, "CHAT_NO_CONFIGURADO")
+
+
 if __name__ == "__main__":
     unittest.main()
