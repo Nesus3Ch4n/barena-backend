@@ -1,9 +1,12 @@
-from fastapi import APIRouter, Depends, Query
+import hmac
+import os
+
+from fastapi import APIRouter, Depends, Header, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.service import get_roles_for_user
 from app.shared.database import get_db
-from app.shared.errors import Forbidden
+from app.shared.errors import AppError, Forbidden
 from app.shared.security import get_current_user
 from app.whatsapp import service
 
@@ -23,3 +26,28 @@ async def outbox(
     if not any(r in roles for r in STAFF):
         raise Forbidden("Solo organizadores pueden revisar la cola de WhatsApp")
     return {"success": True, "data": await service.resumen(db, estado, limite), "error": None}
+
+
+@router.post("/outbox/procesar", response_model=dict)
+async def procesar_outbox(
+    limite: int = Query(default=10, ge=1, le=25),
+    user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    roles = await get_roles_for_user(db, user.id)
+    if not any(r in roles for r in STAFF):
+        raise Forbidden("Solo organizadores pueden procesar la cola de WhatsApp")
+    return {"success": True, "data": await service.procesar(limite), "error": None}
+
+
+@router.post("/outbox/procesar-cron", response_model=dict)
+async def procesar_cron(
+    limite: int = Query(default=10, ge=1, le=25),
+    x_whatsapp_secret: str | None = Header(default=None),
+):
+    esperado = os.getenv("WHATSAPP_CRON_SECRET")
+    if not esperado:
+        raise AppError(503, "CRON_NO_CONFIGURADO", "Falta WHATSAPP_CRON_SECRET en el servidor")
+    if not x_whatsapp_secret or not hmac.compare_digest(x_whatsapp_secret, esperado):
+        raise Forbidden("Secreto de cron invalido")
+    return {"success": True, "data": await service.procesar(limite), "error": None}

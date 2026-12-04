@@ -1,23 +1,30 @@
-"""Cola de salida de WhatsApp en modo borrador.
+"""Cola de salida de WhatsApp.
 
-No envia nada: guarda el mensaje con el mismo evento que la notificacion
-in-app, listo para un proveedor futuro. Best-effort: nunca rompe el flujo de
-negocio que origino la notificacion.
+La notificacion in-app y el mensaje de WhatsApp nacen del mismo evento. La
+cola se llena en 'borrador' y un procesador la envia por el gateway elegido.
+Best-effort: nunca rompe el flujo de negocio que origino la notificacion.
 """
 import logging
 import os
 import re
+from datetime import datetime, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.auth.models import Profile
 from app.shared.database import AsyncSessionLocal
+from app.shared.errors import AppError
+from app.whatsapp import evolution
 from app.whatsapp.models import WhatsappOutbox
 
 log = logging.getLogger("servetrack.whatsapp")
 
 _session_factory = AsyncSessionLocal
+
+MAX_INTENTOS = 3
+# Lock de sesion: un solo procesador a la vez aunque haya cron y staff.
+LOCK_ID = 1464023652
 
 
 def telefono_e164(valor: str | None, pais: str = "57") -> str | None:
@@ -52,8 +59,8 @@ async def encolar(user_id, evento_id, tipo, titulo, cuerpo=None, *,
                 datos.setdefault("partido_id", str(partido_id))
             if torneo_id:
                 datos.setdefault("torneo_id", str(torneo_id))
-            # shortcut: sin proveedor elegido todo queda en 'borrador';
-            # cuando exista adaptador, procesar esta cola y pasar a 'enviado'.
+            # La cola queda en 'borrador' hasta que el gateway este configurado;
+            # el procesador la envia y la pasa a 'enviado' o 'error'.
             resultado = await sesion.execute(
                 pg_insert(WhatsappOutbox).values(
                     user_id=str(user_id),
@@ -72,6 +79,75 @@ async def encolar(user_id, evento_id, tipo, titulo, cuerpo=None, *,
     except Exception:
         log.warning("whatsapp no encolado user=%s evento=%s", user_id, evento_id, exc_info=True)
         return False
+
+
+async def procesar(limite: int = 10, max_intentos: int = MAX_INTENTOS, *,
+                   session_factory=None, enviar=None) -> dict:
+    """Envia hasta `limite` mensajes pendientes, con un solo procesador a la vez."""
+    if enviar is None:
+        if not evolution.configurado():
+            raise AppError(503, "WHATSAPP_NO_CONFIGURADO",
+                           "Configura EVOLUTION_API_URL, EVOLUTION_API_KEY y EVOLUTION_INSTANCE")
+        enviar = evolution.enviar_texto
+
+    fabrica = session_factory or _session_factory
+    detalle = []
+    enviados = errores = 0
+
+    async with fabrica() as sesion:
+        adquirido = False
+        try:
+            libre = (await sesion.execute(
+                select(func.pg_try_advisory_lock(LOCK_ID))
+            )).scalar()
+            if not libre:
+                return {"procesados": 0, "enviados": 0, "errores": 0,
+                        "ocupado": True, "detalle": []}
+            adquirido = True
+
+            filas = (await sesion.execute(
+                select(WhatsappOutbox)
+                .where(WhatsappOutbox.estado.in_(("borrador", "error")),
+                       WhatsappOutbox.intentos < max_intentos)
+                .order_by(WhatsappOutbox.creado_en)
+                .limit(limite)
+            )).scalars().all()
+
+            for fila in filas:
+                fila.intentos = (fila.intentos or 0) + 1
+                fila.proveedor = "evolution"
+                try:
+                    await enviar(fila.telefono, _texto(fila))
+                except Exception as exc:
+                    fila.estado = "error"
+                    fila.ultimo_error = str(exc)[:500]
+                    errores += 1
+                    detalle.append({"id": str(fila.id), "estado": "error",
+                                    "error": fila.ultimo_error})
+                else:
+                    fila.estado = "enviado"
+                    fila.enviado_en = datetime.now(timezone.utc)
+                    fila.ultimo_error = None
+                    enviados += 1
+                    detalle.append({"id": str(fila.id), "estado": "enviado"})
+                await sesion.commit()
+
+            return {"procesados": len(filas), "enviados": enviados,
+                    "errores": errores, "ocupado": False, "detalle": detalle}
+        except Exception:
+            await sesion.rollback()
+            raise
+        finally:
+            if adquirido:
+                try:
+                    await sesion.execute(select(func.pg_advisory_unlock(LOCK_ID)))
+                    await sesion.commit()
+                except Exception:
+                    log.warning("whatsapp: no se pudo liberar el lock", exc_info=True)
+
+
+def _texto(fila) -> str:
+    return f"{fila.titulo}\n\n{fila.cuerpo}" if fila.cuerpo else fila.titulo
 
 
 async def resumen(db, estado: str | None = None, limite: int = 50) -> dict:
@@ -95,7 +171,7 @@ async def resumen(db, estado: str | None = None, limite: int = 50) -> dict:
         "cola": {"borrador": conteo.get("borrador", 0), "pendiente": conteo.get("pendiente", 0),
                  "enviado": conteo.get("enviado", 0), "error": conteo.get("error", 0)},
         "cobertura": {"perfiles": total, "con_telefono": con_telefono, "sin_telefono": total - con_telefono},
-        "proveedor": os.getenv("WHATSAPP_PROVIDER") or None,
+        "proveedor": os.getenv("WHATSAPP_PROVIDER") or ("evolution" if evolution.configurado() else None),
         "items": [
             {
                 "id": str(i.id), "user_id": str(i.user_id), "evento_id": i.evento_id,
