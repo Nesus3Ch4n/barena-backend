@@ -1,4 +1,4 @@
--- Seed ServeTrack — ejecutar si alembic no crea seed o para reset
+-- Seed ServeTrack — solo desarrollo local; contraseñas conocidas, nunca aplicar en producción.
 INSERT INTO roles (id, descripcion) VALUES
  ('super_admin','Administrador plataforma global'),
  ('organizador','Organizador dueño de torneo'),

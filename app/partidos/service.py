@@ -218,8 +218,8 @@ async def generar_fixture(db: AsyncSession, categoria_id: str, bracket_tipo: str
     await db.flush()
     return partidos_creados
 
-async def actualizar_grupo(db: AsyncSession, grupo_id: str, data: dict) -> Grupo:
-    res = await db.execute(select(Grupo).where(Grupo.id == grupo_id))
+async def actualizar_grupo(db: AsyncSession, categoria_id: str, grupo_id: str, data: dict) -> Grupo:
+    res = await db.execute(select(Grupo).where(Grupo.id == grupo_id, Grupo.categoria_id == categoria_id))
     grupo = res.scalar_one_or_none()
     if not grupo:
         raise NotFound("GRUPO_NOT_FOUND", "Grupo no existe", {"id": grupo_id})
@@ -234,8 +234,8 @@ async def actualizar_grupo(db: AsyncSession, grupo_id: str, data: dict) -> Grupo
     await db.flush()
     return grupo
 
-async def eliminar_grupo(db: AsyncSession, grupo_id: str) -> None:
-    res = await db.execute(select(Grupo).where(Grupo.id == grupo_id))
+async def eliminar_grupo(db: AsyncSession, categoria_id: str, grupo_id: str) -> None:
+    res = await db.execute(select(Grupo).where(Grupo.id == grupo_id, Grupo.categoria_id == categoria_id))
     grupo = res.scalar_one_or_none()
     if not grupo:
         raise NotFound("GRUPO_NOT_FOUND", "Grupo no existe", {"id": grupo_id})
@@ -692,6 +692,12 @@ async def _guardar_snapshot(db: AsyncSession, categoria_id: str, cat, clasificad
                           "cupo": getattr(cat, "clasificados", None), "emp": emparejamiento,
                           "filas": _json.dumps(filas), "bracket": _json.dumps(bracket)})
         await db.flush()
+        # Best-effort: si la migración 019 no está aplicada no debe bloquear el avanzar.
+        res_t = await db.execute(_text("SELECT r.torneo_id FROM ramas r JOIN categorias c ON c.rama_id = r.id WHERE c.id = :cid"), {"cid": categoria_id})
+        torneo_id = res_t.scalar_one_or_none()
+        if torneo_id:
+            from app.rankings.service import registrar_historial_clasificacion
+            await registrar_historial_clasificacion(db, str(torneo_id))
     except Exception:
         pass
 
@@ -832,6 +838,16 @@ async def programar_partido(db: AsyncSession, partido_id: str, cancha: str = Non
         partido.fecha_hora = fecha_hora
     await db.flush()
     await _emitir_cambio_partido(db, partido, antes)
+    # Notificaciones Telegram (no bloquea el flujo si falla).
+    try:
+        from app.notificaciones.telegram_service import programar_avisos_para_partido, cancelar_avisos_partido
+        await cancelar_avisos_partido(db, partido_id)
+        await programar_avisos_para_partido(db, partido_id)
+    except Exception:
+        pass
+    return partido
+
+
     return partido
 
 
@@ -862,7 +878,34 @@ async def _emitir_cambio_partido(db, partido, antes: dict = None, cambios: dict 
             "notificación de partido no emitida partido=%s", getattr(partido, "id", None), exc_info=True
         )
 
-async def registrar_resultado(db: AsyncSession, partido_id: str, sets: list, is_organizador: bool = False, tarjetas: dict = None) -> Partido:
+
+async def _upsert_sets(db: AsyncSession, partido: Partido, sets: list, user_id: str | None = None) -> None:
+    """Guarda los sets sin borrar la fila y audita cada modificación (MÓDULO 2)."""
+    from app.shared.audit import registrar_auditoria
+    for s in sets:
+        ganador = partido.equipo_local_id if s["pts_local"] > s["pts_visitante"] else partido.equipo_visit_id
+        res3 = await db.execute(select(SetPartido).where(SetPartido.partido_id == partido.id, SetPartido.numero_set == s["numero_set"]))
+        existing = res3.scalar_one_or_none()
+        if existing:
+            antes = {"pts_local": existing.pts_local, "pts_visitante": existing.pts_visitante}
+            if antes["pts_local"] == s["pts_local"] and antes["pts_visitante"] == s["pts_visitante"]:
+                continue
+            existing.pts_local = s["pts_local"]
+            existing.pts_visitante = s["pts_visitante"]
+            existing.ganador_id = ganador
+            existing.duracion_min = s.get("duracion_min")
+            await registrar_auditoria(db, user_id, "UPDATE", "set_partido", str(existing.id), {
+                "partido_id": str(partido.id),
+                "numero_set": s["numero_set"],
+                "antes": antes,
+                "despues": {"pts_local": s["pts_local"], "pts_visitante": s["pts_visitante"]},
+            })
+        else:
+            sp = SetPartido(partido_id=partido.id, numero_set=s["numero_set"], pts_local=s["pts_local"], pts_visitante=s["pts_visitante"], ganador_id=ganador, duracion_min=s.get("duracion_min"))
+            db.add(sp)
+
+
+async def registrar_resultado(db: AsyncSession, partido_id: str, sets: list, is_organizador: bool = False, tarjetas: dict = None, user_id: str | None = None) -> Partido:
     res = await db.execute(select(Partido).where(Partido.id == partido_id))
     partido = res.scalar_one_or_none()
     if not partido:
@@ -897,19 +940,8 @@ async def registrar_resultado(db: AsyncSession, partido_id: str, sets: list, is_
                 raise AppError(400, "SET_EMPATE", "Set no puede empatar")
             if requiere2 and w - l < 2:
                 raise AppError(400, "PTS_DIFERENCIA", f"Set {s['numero_set']} requiere ventaja de 2 puntos ({w}-{l} no es válido)")
-        # Upsert
-        for s in sets:
-            ganador = partido.equipo_local_id if s["pts_local"] > s["pts_visitante"] else partido.equipo_visit_id
-            res3 = await db.execute(select(SetPartido).where(SetPartido.partido_id == partido_id, SetPartido.numero_set == s["numero_set"]))
-            existing = res3.scalar_one_or_none()
-            if existing:
-                existing.pts_local = s["pts_local"]
-                existing.pts_visitante = s["pts_visitante"]
-                existing.ganador_id = ganador
-                existing.duracion_min = s.get("duracion_min")
-            else:
-                sp = SetPartido(partido_id=partido_id, numero_set=s["numero_set"], pts_local=s["pts_local"], pts_visitante=s["pts_visitante"], ganador_id=ganador, duracion_min=s.get("duracion_min"))
-                db.add(sp)
+        # Upsert (no borra historial). Audita solo cambios sobre sets ya existentes.
+        await _upsert_sets(db, partido, sets, user_id)
         wins_local = sum(1 for s in sets if s["pts_local"] > s["pts_visitante"])
         wins_visit = 2 - wins_local
         total_local = sum(s["pts_local"] for s in sets)
@@ -964,18 +996,7 @@ async def registrar_resultado(db: AsyncSession, partido_id: str, sets: list, is_
             raise AppError(400, "PTS_TOPE", f"Set {s['numero_set']}: ganador debe llegar mínimo a {req}")
 
     # Upsert sets (don't delete history)
-    for s in sets:
-        ganador = partido.equipo_local_id if s["pts_local"] > s["pts_visitante"] else partido.equipo_visit_id
-        res3 = await db.execute(select(SetPartido).where(SetPartido.partido_id == partido_id, SetPartido.numero_set == s["numero_set"]))
-        existing = res3.scalar_one_or_none()
-        if existing:
-            existing.pts_local = s["pts_local"]
-            existing.pts_visitante = s["pts_visitante"]
-            existing.ganador_id = ganador
-            existing.duracion_min = s.get("duracion_min")
-        else:
-            sp = SetPartido(partido_id=partido_id, numero_set=s["numero_set"], pts_local=s["pts_local"], pts_visitante=s["pts_visitante"], ganador_id=ganador, duracion_min=s.get("duracion_min"))
-            db.add(sp)
+    await _upsert_sets(db, partido, sets, user_id)
 
     # Determine match winner
     wins_local = sum(1 for s in sets if s["pts_local"] > s["pts_visitante"])
@@ -1073,6 +1094,10 @@ async def crear_partido_manual(db: AsyncSession, data: dict) -> Partido:
         r = await db.execute(select(Equipo).where(Equipo.id == eid, Equipo.categoria_id == cat_id))
         if not r.scalar_one_or_none():
             raise BadRequest("EQUIPO_INVALIDO", f"Equipo {eid} no pertenece a la categoria")
+    if data.get("grupo_id"):
+        rg = await db.execute(select(Grupo).where(Grupo.id == data["grupo_id"], Grupo.categoria_id == cat_id))
+        if not rg.scalar_one_or_none():
+            raise BadRequest("GRUPO_INVALIDO", "El grupo no pertenece a la categoria")
     if data.get("equipo_local_id") == data.get("equipo_visit_id"):
         raise BadRequest("EQUIPOS_IGUALES", "Local y visita no pueden ser el mismo")
     p = Partido(
@@ -1294,32 +1319,35 @@ async def descalificados_set_actual(db: AsyncSession, partido_id: str) -> set:
     return {e.atleta_id for e in evs if not e.revocado and e.tipo == "descalificacion" and e.seq > ult and e.atleta_id}
 
 async def verify_juez_partido(db: AsyncSession, partido_id: str, user_id: str, roles: list) -> str:
-    """Jueces solo operan partidos de torneos vinculados. Org/admin pasan. Devuelve torneo_id."""
-    if "super_admin" in roles or "organizador" in roles:
+    """Jueces vinculados y organizadores dueños operan partidos. Devuelve torneo_id."""
+    from app.shared.errors import Forbidden, AppError
+    if "super_admin" in roles:
         return ""
-    if "juez_anotador" not in roles:
-        from app.shared.errors import Forbidden
+    if not any(r in roles for r in ("juez_anotador", "organizador")):
         raise Forbidden("Requiere rol de juez, organizador o super admin")
-    from app.torneos.models import Categoria, Rama, TorneoJuez
+    from app.torneos.models import Categoria, Rama, Torneo, TorneoJuez
     res = await db.execute(select(Partido).where(Partido.id == partido_id))
     partido = res.scalar_one_or_none()
     if not partido:
-        from app.shared.errors import NotFound
         raise NotFound("PARTIDO_NOT_FOUND", "Partido no existe", {"id": partido_id})
     res2 = await db.execute(
         select(Rama.torneo_id).join(Categoria, Categoria.rama_id == Rama.id).where(Categoria.id == partido.categoria_id)
     )
     torneo_id = res2.scalar_one_or_none()
     if not torneo_id:
-        from app.shared.errors import NotFound
         raise NotFound("TORNEO_NOT_FOUND", "Torneo no encontrado")
+    if "organizador" in roles:
+        res4 = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+        torneo = res4.scalar_one_or_none()
+        if not torneo or str(torneo.organizador_id) != str(user_id):
+            raise Forbidden("No eres organizador de este torneo")
+        return str(torneo_id)
     try:
         res3 = await db.execute(select(TorneoJuez).where(TorneoJuez.torneo_id == str(torneo_id), TorneoJuez.user_id == str(user_id)))
         vinculado = res3.scalar_one_or_none()
-    except Exception:
-        return str(torneo_id)  # sin tabla torneo_jueces (migración 015 pendiente): modo legacy
+    except Exception as exc:
+        raise AppError(409, "MIGRACION_PENDIENTE", "Aplica la migración 015 para gestionar jueces", {"detalle": str(exc)}) from exc
     if not vinculado:
-        from app.shared.errors import Forbidden
         raise Forbidden("No estás vinculado como juez de este torneo")
     return str(torneo_id)
 
@@ -1367,6 +1395,18 @@ def _set_target(cat: Categoria, set_num: int) -> int:
 
 def _punto_numero_en_set(eventos: list[PartidoEvento], set_ganado_seq: int) -> int:
     return sum(1 for e in eventos if not e.revocado and e.tipo == "punto" and e.seq > set_ganado_seq) + 1
+
+async def live_snapshot_public(db: AsyncSession, partido_id: str) -> dict:
+    """Snapshot público solo de torneos publicados."""
+    from app.torneos.service import get_torneo_publico
+    partido = await _live_partido(db, partido_id)
+    res = await db.execute(
+        select(Rama.torneo_id).join(Categoria, Categoria.rama_id == Rama.id).where(Categoria.id == partido.categoria_id)
+    )
+    torneo_id = res.scalar_one_or_none()
+    await get_torneo_publico(db, str(torneo_id))
+    return await live_snapshot(db, partido_id)
+
 
 async def live_snapshot(db: AsyncSession, partido_id: str) -> dict:
     """Estado completo y derivado del marcador en vivo."""
@@ -2028,6 +2068,12 @@ async def finalizar_partido(db: AsyncSession, partido_id: str) -> dict:
     await db.flush()
     await _avanzar_ganador(db, partido)
     await _sync_estado_torneo(db, partido.categoria_id)
+    # No hay avisos pendientes de un partido ya finalizado.
+    try:
+        from app.notificaciones.telegram_service import cancelar_avisos_partido
+        await cancelar_avisos_partido(db, partido_id)
+    except Exception:
+        pass
     snap = await live_snapshot(db, partido_id)
     return {"resumen": _resumen_final(partido, snap), "snapshot": snap}
 
@@ -2052,8 +2098,14 @@ async def _sync_estado_torneo(db: AsyncSession, categoria_id: str, force: bool =
         .where(Rama.torneo_id == str(torneo_id))
     )
     total, finalizados = res.one()
-    torneo.estado = "finalizado" if total and finalizados == total else "activo"
+    estado_nuevo = "finalizado" if total and finalizados == total else "activo"
+    estado_anterior = torneo.estado
+    torneo.estado = estado_nuevo
     await db.flush()
+    if estado_nuevo == "finalizado" and estado_anterior != "finalizado":
+        # Cierre deportivo: congela la posición final por atleta (módulo 4).
+        from app.rankings.service import registrar_historial_clasificacion
+        await registrar_historial_clasificacion(db, str(torneo_id))
 
 def _resumen_final(partido: Partido, snap: dict) -> dict:
     return {

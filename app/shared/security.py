@@ -19,9 +19,11 @@ from app.shared.errors import Unauthorized
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto", bcrypt__ident="2b")
 bearer = HTTPBearer(auto_error=False)
 
-JWT_SECRET = os.getenv("JWT_SECRET") or ("dev-secret-change-me-32-chars-minimum" if os.getenv("ENVIRONMENT") != "production" else None)
+JWT_SECRET = os.getenv("JWT_SECRET")
+if not JWT_SECRET and os.getenv("ENVIRONMENT") in {"development", "dev", "local", "test"}:
+    JWT_SECRET = "dev-secret-change-me-32-chars-minimum"
 if not JWT_SECRET:
-    raise ValueError("JWT_SECRET environment variable is required in production")
+    raise ValueError("JWT_SECRET is required; set it or ENVIRONMENT=development for a dev-only fallback")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM") or "HS256"
 JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES") or "15")
 JWT_REFRESH_DAYS = int(os.getenv("JWT_REFRESH_DAYS") or "7")
@@ -72,9 +74,11 @@ async def get_current_user(
     user = result.scalar_one_or_none()
     if not user:
         raise Unauthorized("Usuario no existe")
+    from app.auth.service import get_roles_for_user
     request.state.user = user
     request.state.user_id = user_id
-    request.state.roles = payload.get("roles", [])
+    # Roles del token son una foto antigua: un cambio de rol debe surtir efecto sin relogin.
+    request.state.roles = await get_roles_for_user(db, str(user.id))
     return user
 
 async def get_optional_user(

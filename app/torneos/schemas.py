@@ -98,6 +98,17 @@ class ClasificacionIn(BaseModel):
     puntos: PuntosClasificacionIn = Field(default_factory=PuntosClasificacionIn)
 
 
+class PuntosClasificacionIn(BaseModel):
+    ganado: int = Field(default=3, ge=0, le=100)
+    empatado: int = Field(default=2, ge=0, le=100)
+    perdido: int = Field(default=1, ge=0, le=100)
+
+
+class ClasificacionIn(BaseModel):
+    criterios: List[Literal["puntos", "sets", "puntos_partido"]] = Field(min_length=1, max_length=3)
+    puntos: PuntosClasificacionIn = Field(default_factory=PuntosClasificacionIn)
+
+
 class VisibilidadUpdate(BaseModel):
     fixture_visible: Optional[bool] = None
     grupos_visible: Optional[bool] = None

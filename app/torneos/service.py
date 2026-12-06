@@ -120,6 +120,9 @@ async def get_torneo_detail(db: AsyncSession, torneo_id: str, current_user_id: s
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
+    # archivado = fuera de todas las vistas; solo se recupera vía POST /restaurar.
+    if torneo.archivado_en is not None:
+        raise NotFound("TORNEO_ARCHIVADO", "Torneo eliminado", {"id": torneo_id})
     # visibility check: if not public and not owner/super_admin, forbid
     # For GET detail we allow if torneo.publico or owner; raw check done in router
 
@@ -136,10 +139,12 @@ async def get_torneo_detail(db: AsyncSession, torneo_id: str, current_user_id: s
 
 async def list_torneos(db: AsyncSession, user_id: str, is_super: bool, is_org: bool = False):
     from sqlalchemy import or_
-    if is_super or is_org:
-        res = await db.execute(select(Torneo).order_by(Torneo.creado_en.desc()))
+    # shortcut: is_org se ignora; el rol global no implica ser dueño de todos los torneos.
+    activos = Torneo.archivado_en.is_(None)
+    if is_super:
+        res = await db.execute(select(Torneo).where(activos).order_by(Torneo.creado_en.desc()))
     else:
-        res = await db.execute(select(Torneo).where(or_(Torneo.organizador_id == user_id, Torneo.publico == True)).order_by(Torneo.creado_en.desc()))
+        res = await db.execute(select(Torneo).where(activos, or_(Torneo.organizador_id == user_id, Torneo.publico == True)).order_by(Torneo.creado_en.desc()))
     return res.scalars().all()
 
 
@@ -197,6 +202,7 @@ async def list_mis_torneos(db: AsyncSession, user_id: str | None):
             "slug": torneo.slug,
             "estado": torneo.estado,
             "publico": torneo.publico,
+            "archivado_en": torneo.archivado_en.isoformat() if torneo.archivado_en else None,
             "ciudad": torneo.ciudad,
             "sede": torneo.sede,
             "fecha_inicio": torneo.fecha_inicio.isoformat() if torneo.fecha_inicio else None,
@@ -269,7 +275,7 @@ async def update_torneo(db: AsyncSession, torneo_id: str, data) -> Torneo:
     return torneo
 
 async def get_public_by_slug(db: AsyncSession, slug: str):
-    res = await db.execute(select(Torneo).where(Torneo.slug == slug, Torneo.publico == True))
+    res = await db.execute(select(Torneo).where(Torneo.slug == slug, Torneo.publico == True, Torneo.archivado_en.is_(None)))
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_PUBLIC", "Torneo no es público o no existe", {"slug": slug})
@@ -277,7 +283,7 @@ async def get_public_by_slug(db: AsyncSession, slug: str):
 
 
 async def get_torneo_publico(db: AsyncSession, torneo_id: str) -> Torneo:
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id, Torneo.archivado_en.is_(None)))
     torneo = res.scalar_one_or_none()
     if not torneo or not torneo.publico:
         raise NotFound("TORNEO_NOT_PUBLIC", "Torneo no es público o no existe", {"id": torneo_id})
@@ -299,11 +305,12 @@ async def _tabla_jueces_ok(db: AsyncSession) -> bool:
     return bool(res.scalar_one_or_none())
 
 async def _torneo_para_jueces(db: AsyncSession, torneo_id: str, user_id: str, is_super: bool, is_org: bool = False):
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id, Torneo.archivado_en.is_(None)))
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
-    if torneo.organizador_id != user_id and not is_super and not is_org:
+    # shortcut: is_org se ignora; el rol global no implica ser dueño de este torneo.
+    if torneo.organizador_id != user_id and not is_super:
         raise AppError(403, "FORBIDDEN", "No eres organizador de este torneo")
     if not await _tabla_jueces_ok(db):
         raise AppError(409, "MIGRACION_PENDIENTE", "Aplica la migración 015 para gestionar jueces")
@@ -435,13 +442,68 @@ async def desvincular_juez(db: AsyncSession, torneo_id: str, target_id: str, use
     await db.flush()
     return {"user_id": target_id, "vinculado": False}
 
-async def delete_torneo(db: AsyncSession, torneo_id: str):
+async def delete_torneo(db: AsyncSession, torneo_id: str, user_id: str | None = None):
+    """Soft-delete: marca `archivado_en` y conserva todo el dato deportivo.
+
+    Antes era un borrado físico en cascada (partido_eventos, estadisticas y
+    clasificacion_congelada se perdían sin copia).
+    """
     res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
-    await db.delete(torneo)
+    if torneo.archivado_en is not None:
+        return torneo  # idempotente: ya estaba archivado
+    from app.shared.audit import registrar_auditoria
+    torneo.estado_anterior = torneo.estado
+    torneo.archivado_en = datetime.now(timezone.utc)
+    torneo.archivado_por = user_id
     await db.flush()
+    await registrar_auditoria(db, user_id, "DELETE", "torneo", torneo.id, {
+        "torneo_id": torneo.id,
+        "nombre": torneo.nombre,
+        "estado_anterior": torneo.estado_anterior,
+        "estado_posterior": "archivado",
+    })
+    return torneo
+
+
+async def restaurar_torneo(db: AsyncSession, torneo_id: str, user_id: str | None = None) -> Torneo:
+    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+    torneo = res.scalar_one_or_none()
+    if not torneo:
+        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
+    if torneo.archivado_en is None:
+        return torneo  # idempotente: no estaba archivado
+    from app.shared.audit import registrar_auditoria
+    estado_anterior = torneo.estado_anterior or "archivado"
+    torneo.archivado_en = None
+    torneo.archivado_por = None
+    torneo.estado_anterior = None
+    await db.flush()
+    await registrar_auditoria(db, user_id, "UPDATE", "torneo", torneo.id, {
+        "torneo_id": torneo.id,
+        "nombre": torneo.nombre,
+        "estado_anterior": estado_anterior,
+        "estado_posterior": torneo.estado,
+    })
+    return torneo
+
+def _estado_publico(torneo: Torneo, total: int = 0, finalizados: int = 0, en_juego: int = 0) -> str:
+    """Estado que ve el público. La DB solo guarda borrador/activo/finalizado;
+    aquí se deriva en vivo para no depender de que alguien lo cambie a mano."""
+    if torneo.estado == "finalizado":
+        return "finalizado"
+    hoy = (datetime.now(timezone.utc) - timedelta(hours=5)).date()
+    ini = torneo.fecha_inicio.date() if torneo.fecha_inicio else None
+    fin = torneo.fecha_fin.date() if torneo.fecha_fin else None
+    if fin and total > 0 and hoy > fin:
+        return "finalizado"
+    if en_juego > 0 or (total > 0 and finalizados > 0):
+        return "activo"
+    if ini and fin and total > 0 and ini <= hoy <= fin:
+        return "activo"
+    return torneo.estado
 
 def _estado_publico(torneo: Torneo, total: int = 0, finalizados: int = 0, en_juego: int = 0) -> str:
     """Estado que ve el público. La DB solo guarda borrador/activo/finalizado;
@@ -460,7 +522,7 @@ def _estado_publico(torneo: Torneo, total: int = 0, finalizados: int = 0, en_jue
     return torneo.estado
 
 async def list_torneos_publicos(db: AsyncSession):
-    res = await db.execute(select(Torneo).where(Torneo.publico == True).order_by(Torneo.creado_en.desc()))
+    res = await db.execute(select(Torneo).where(Torneo.publico == True, Torneo.archivado_en.is_(None)).order_by(Torneo.creado_en.desc()))
     torneos = res.scalars().all()
     ids = [t.id for t in torneos]
     if not ids:

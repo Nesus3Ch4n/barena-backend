@@ -6,7 +6,7 @@ from app.shared.database import get_db
 from app.shared.security import get_current_user
 from app.shared.errors import AppError, NotFound, Forbidden, BadRequest
 from app.torneos.schemas import CategoriaIn, CategoriaUpdate, RamaIn, RamaUpdate, TorneoCreate, TorneoUpdate, VisibilidadUpdate, JuezVincularIn, JuezRolIn, ComunicarIn, ClasificacionIn
-from app.torneos.service import create_categoria, create_rama, delete_categoria, delete_rama, create_torneo, delete_torneo, get_torneo_detail, list_torneos, list_torneos_publicos, list_mis_torneos, update_categoria, update_rama, update_torneo, update_visibilidad, get_public_by_slug, get_torneo_publico, requiere_visibilidad, listar_jueces, vincular_juez, desvincular_juez, asignar_rol_juez, buscar_usuarios_jueces, get_tablero, list_amonestaciones_torneo, get_inscripciones, get_deportistas, comunicar
+from app.torneos.service import create_categoria, create_rama, delete_categoria, delete_rama, create_torneo, delete_torneo, restaurar_torneo, get_torneo_detail, list_torneos, list_torneos_publicos, list_mis_torneos, update_categoria, update_rama, update_torneo, update_visibilidad, get_public_by_slug, get_torneo_publico, requiere_visibilidad, listar_jueces, vincular_juez, desvincular_juez, asignar_rol_juez, buscar_usuarios_jueces, get_tablero, list_amonestaciones_torneo, get_inscripciones, get_deportistas, comunicar
 from app.torneos.models import Torneo, Grupo
 from app.torneos.en_vivo import get_centro_en_vivo
 from app.torneos.clasificacion import get_clasificacion, guardar_clasificacion
@@ -21,6 +21,17 @@ def _validate_uuid(value: str, field: str = "id"):
 
 router = APIRouter(prefix="/torneos", tags=["torneos"])
 public_router = APIRouter(prefix="/public", tags=["public"])
+
+
+async def _torneo_admin(db: AsyncSession, torneo_id: str, user_id: str, is_super: bool):
+    # shortcut: is_org se ignora; el rol global no implica ser dueño de este torneo.
+    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+    torneo = res.scalar_one_or_none()
+    if not torneo:
+        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
+    if not is_super and str(torneo.organizador_id) != str(user_id):
+        raise Forbidden("No eres organizador de este torneo")
+    return torneo
 
 @router.post("", status_code=201, response_model=dict)
 async def crear_torneo(body: TorneoCreate, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
@@ -45,27 +56,15 @@ async def mis_torneos(request: Request, user=Depends(get_current_user), db: Asyn
 @router.get("/{torneo_id}/clasificacion", response_model=dict)
 async def obtener_clasificacion(torneo_id: str, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(torneo_id, "torneo_id")
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
-    torneo = res.scalar_one_or_none()
-    if not torneo:
-        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
     is_super = "super_admin" in getattr(request.state, "roles", [])
-    is_org = "organizador" in getattr(request.state, "roles", [])
-    if not is_super and not is_org:
-        raise Forbidden("Solo el organizador puede ver esta configuración")
+    torneo = await _torneo_admin(db, torneo_id, user.id, is_super)
     return {"success": True, "data": get_clasificacion(torneo), "error": None}
 
 @router.put("/{torneo_id}/clasificacion", response_model=dict)
 async def actualizar_clasificacion(torneo_id: str, body: ClasificacionIn, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(torneo_id, "torneo_id")
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
-    torneo = res.scalar_one_or_none()
-    if not torneo:
-        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
     is_super = "super_admin" in getattr(request.state, "roles", [])
-    is_org = "organizador" in getattr(request.state, "roles", [])
-    if not is_super and not is_org:
-        raise Forbidden("No eres organizador de este torneo")
+    torneo = await _torneo_admin(db, torneo_id, user.id, is_super)
     data = await guardar_clasificacion(db, torneo, user.id, body.criterios, body.puntos.model_dump())
     return {"success": True, "data": data, "error": None}
 
@@ -150,17 +149,11 @@ async def comunicar_torneo(torneo_id: str, body: ComunicarIn, request: Request, 
 @router.get("/{torneo_id}", response_model=dict)
 async def detalle_torneo(torneo_id: str, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(torneo_id, "torneo_id")
-    # check ownership via RLS-like logic
     is_super = "super_admin" in getattr(request.state, "roles", [])
-    is_org = "organizador" in getattr(request.state, "roles", [])
-    # fetch
     result = await get_torneo_detail(db, torneo_id)
     torneo = result["torneo"]
-    if torneo.organizador_id != user.id and not is_super and not is_org:
-        # allow if public? detail should be allowed for public even if not owner
-        if not torneo.publico:
-            raise Forbidden("No tienes permiso para ver este torneo")
-    # organizador puede ver cualquier torneo (público o privado) para editar
+    if not is_super and str(torneo.organizador_id) != str(user.id) and not torneo.publico:
+        raise Forbidden("No tienes permiso para ver este torneo")
     ramas_data = []
     for rama, cats in result["ramas"]:
         ramas_data.append({"id": rama.id, "tipo": rama.tipo, "nombre_custom": rama.nombre_custom, "categorias": [{"id": c.id, "nombre": c.nombre, "formato": c.formato, "equipos_x_grupo": c.equipos_x_grupo, "avance_x_grupo": c.avance_x_grupo, "clasificados": getattr(c, "clasificados", None), "criterio_emparejamiento": getattr(c, "criterio_emparejamiento", "directo"), "reglas_partido": getattr(c, "reglas_partido", None) or {}, "clasificacion": getattr(c, "clasificacion", "grupos"), "ranking_general_enabled": getattr(c, "ranking_general_enabled", True), "bracket_tipo": getattr(c, "bracket_tipo", "general"), "diferencia_dos_puntos": getattr(c, "diferencia_dos_puntos", True), "sets_x_partido": c.sets_x_partido, "puntos_x_set": c.puntos_x_set, "criterio_clasif": getattr(c, "criterio_clasif", "PTS>SF>CP>JL")} for c in cats]})
@@ -170,14 +163,7 @@ async def detalle_torneo(torneo_id: str, request: Request, user=Depends(get_curr
 async def patch_visibilidad(torneo_id: str, body: VisibilidadUpdate, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(torneo_id, "torneo_id")
     is_super = "super_admin" in getattr(request.state, "roles", [])
-    is_org = "organizador" in getattr(request.state, "roles", [])
-    # verify owner - cualquier organizador puede editar
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
-    torneo = res.scalar_one_or_none()
-    if not torneo:
-        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
-    if not is_super and not is_org:
-        raise Forbidden("No eres organizador de este torneo")
+    await _torneo_admin(db, torneo_id, user.id, is_super)
     updated = await update_visibilidad(db, torneo_id, body)
     return {"success": True, "data": {"id": updated.id, "config_visibilidad": updated.config_visibilidad, "publico": updated.publico}, "error": None}
 
@@ -185,13 +171,7 @@ async def patch_visibilidad(torneo_id: str, body: VisibilidadUpdate, request: Re
 async def actualizar_torneo(torneo_id: str, body: TorneoUpdate, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(torneo_id, "torneo_id")
     is_super = "super_admin" in getattr(request.state, "roles", [])
-    is_org = "organizador" in getattr(request.state, "roles", [])
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
-    torneo = res.scalar_one_or_none()
-    if not torneo:
-        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
-    if not is_super and not is_org:
-        raise Forbidden("No eres organizador de este torneo")
+    await _torneo_admin(db, torneo_id, user.id, is_super)
     updated = await update_torneo(db, torneo_id, body)
     return {"success": True, "data": {"id": updated.id, "nombre": updated.nombre, "slug": updated.slug, "sede": updated.sede, "ciudad": updated.ciudad, "fecha_inicio": str(updated.fecha_inicio) if updated.fecha_inicio else None, "fecha_fin": str(updated.fecha_fin) if updated.fecha_fin else None, "publico": updated.publico, "estado": updated.estado}, "error": None}
 
@@ -199,28 +179,26 @@ async def actualizar_torneo(torneo_id: str, body: TorneoUpdate, request: Request
 async def eliminar_torneo(torneo_id: str, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(torneo_id, "torneo_id")
     is_super = "super_admin" in getattr(request.state, "roles", [])
-    is_org = "organizador" in getattr(request.state, "roles", [])
-    if not is_super and not is_org:
-        raise Forbidden("No eres organizador")
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
-    torneo = res.scalar_one_or_none()
-    if not torneo:
-        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
-    await delete_torneo(db, torneo_id)
-    return {"success": True, "data": {"deleted": True}, "error": None}
+    await _torneo_admin(db, torneo_id, user.id, is_super)
+    torneo = await delete_torneo(db, torneo_id, user.id)
+    return {"success": True, "data": {"deleted": True, "archivado_en": torneo.archivado_en.isoformat() if torneo.archivado_en else None}, "error": None}
+
+
+@router.post("/{torneo_id}/restaurar", response_model=dict)
+async def restaurar(torneo_id: str, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Recupera un torneo archivado. Dueño o super_admin (mismo gate que borrar)."""
+    _validate_uuid(torneo_id, "torneo_id")
+    is_super = "super_admin" in getattr(request.state, "roles", [])
+    await _torneo_admin(db, torneo_id, user.id, is_super)
+    torneo = await restaurar_torneo(db, torneo_id, user.id)
+    return {"success": True, "data": {"id": torneo.id, "restored": True, "estado": torneo.estado}, "error": None}
 
 # ---------- Ramas ----------
 @router.post("/{torneo_id}/ramas", status_code=201, response_model=dict)
 async def crear_rama(torneo_id: str, body: RamaIn, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(torneo_id, "torneo_id")
     is_super = "super_admin" in getattr(request.state, "roles", [])
-    is_org = "organizador" in getattr(request.state, "roles", [])
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
-    torneo = res.scalar_one_or_none()
-    if not torneo:
-        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
-    if not is_super and not is_org:
-        raise Forbidden("No eres organizador de este torneo")
+    await _torneo_admin(db, torneo_id, user.id, is_super)
     rama = await create_rama(db, torneo_id, body)
     return {"success": True, "data": {"id": rama.id, "tipo": rama.tipo, "nombre_custom": rama.nombre_custom, "activa": rama.activa}, "error": None}
 
@@ -236,7 +214,7 @@ async def actualizar_rama(rama_id: str, body: RamaUpdate, request: Request, user
         raise NotFound("RAMA_NOT_FOUND", "Rama no existe", {"id": rama_id})
     res2 = await db.execute(select(Torneo).where(Torneo.id == rama.torneo_id))
     torneo = res2.scalar_one_or_none()
-    if not torneo or (not is_super and not is_org):
+    if not is_super and (not torneo or str(torneo.organizador_id) != str(user.id)):
         raise Forbidden("No eres organizador de este torneo")
     updated = await update_rama(db, rama_id, body)
     return {"success": True, "data": {"id": updated.id, "tipo": updated.tipo, "nombre_custom": updated.nombre_custom, "activa": updated.activa}, "error": None}
@@ -253,7 +231,7 @@ async def eliminar_rama(rama_id: str, request: Request, user=Depends(get_current
         raise NotFound("RAMA_NOT_FOUND", "Rama no existe", {"id": rama_id})
     res2 = await db.execute(select(Torneo).where(Torneo.id == rama.torneo_id))
     torneo = res2.scalar_one_or_none()
-    if not torneo or (not is_super and not is_org):
+    if not is_super and (not torneo or str(torneo.organizador_id) != str(user.id)):
         raise Forbidden("No eres organizador de este torneo")
     await delete_rama(db, rama_id)
     return {"success": True, "data": {"deleted": True}, "error": None}
@@ -271,7 +249,7 @@ async def crear_categoria(rama_id: str, body: CategoriaIn, request: Request, use
         raise NotFound("RAMA_NOT_FOUND", "Rama no existe", {"id": rama_id})
     res2 = await db.execute(select(Torneo).where(Torneo.id == rama.torneo_id))
     torneo = res2.scalar_one_or_none()
-    if not torneo or (not is_super and not is_org):
+    if not is_super and (not torneo or str(torneo.organizador_id) != str(user.id)):
         raise Forbidden("No eres organizador de este torneo")
     cat = await create_categoria(db, rama_id, body)
     return {"success": True, "data": {"id": cat.id, "nombre": cat.nombre, "formato": cat.formato}, "error": None}
@@ -290,7 +268,7 @@ async def actualizar_categoria(categoria_id: str, body: CategoriaUpdate, request
     rama = res2.scalar_one_or_none()
     res3 = await db.execute(select(Torneo).where(Torneo.id == rama.torneo_id)) if rama else None
     torneo = res3.scalar_one_or_none() if res3 else None
-    if not torneo or (not is_super and not is_org):
+    if not is_super and (not torneo or str(torneo.organizador_id) != str(user.id)):
         raise Forbidden("No eres organizador de este torneo")
     updated = await update_categoria(db, categoria_id, body)
     return {"success": True, "data": {"id": updated.id, "nombre": updated.nombre, "formato": updated.formato, "equipos_x_grupo": updated.equipos_x_grupo}, "error": None}
@@ -309,7 +287,7 @@ async def eliminar_categoria(categoria_id: str, request: Request, user=Depends(g
     rama = res2.scalar_one_or_none()
     res3 = await db.execute(select(Torneo).where(Torneo.id == rama.torneo_id)) if rama else None
     torneo = res3.scalar_one_or_none() if res3 else None
-    if not torneo or (not is_super and not is_org):
+    if not is_super and (not torneo or str(torneo.organizador_id) != str(user.id)):
         raise Forbidden("No eres organizador de este torneo")
     await delete_categoria(db, categoria_id)
     return {"success": True, "data": {"deleted": True}, "error": None}

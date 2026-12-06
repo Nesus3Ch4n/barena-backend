@@ -8,7 +8,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table,
                                 TableStyle, PageBreak, Flowable)
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.shared.errors import AppError, NotFound, Forbidden
 from app.reportes_pdf.charts import barras, dona, lineas
@@ -212,9 +212,31 @@ async def _pdf_evento(db: AsyncSession, tipo: str, torneo_id: str):
     _portada(cuerpo, f"INFORME {tipo.upper()} DEL EVENTO", tor.nombre,
              [f"Sede: {tor.sede or '—'} · Ciudad: {tor.ciudad or '—'}",
               f"Estado: {tor.estado} · Público: {'sí' if tor.publico else 'no'}"])
+    # FASE 8: tipo "final" usa `clasificacion_historial` como fuente de verdad
+    # (escrita al finalizar torneo). "parcial" sigue recalculando en vivo.
+    usar_historial = (tipo == "final")
     for rama, cats in det["ramas"]:
         for cat in cats:
             cuerpo.append(Paragraph(f"{rama.tipo} · {cat.nombre}", EST_H2))
+            if usar_historial:
+                res = await db.execute(
+                    text("""
+                        SELECT h.posicion, e.nombre, h.criterio, h.registrado_en
+                        FROM clasificacion_historial h
+                        JOIN equipos e ON e.id = h.equipo_id
+                        WHERE h.torneo_id = :tid AND h.categoria_id = :cid
+                        ORDER BY h.posicion ASC
+                    """),
+                    {"tid": torneo_id, "cid": cat.id},
+                )
+                filas_hist = res.all()
+                if filas_hist:
+                    filas = [["Pos", "Atleta/Equipo", "Criterio", "Registrado"]]
+                    for pos, nombre, crit, reg in filas_hist:
+                        filas.append([pos, (nombre or "Equipo")[:40], crit or "—", (str(reg)[:16] if reg else "—")])
+                    cuerpo.append(_tabla(filas, [40, 180, 100, 100]))
+                    continue
+                # Fallback: torneo finalizado antes de 019 → recalcular en vivo.
             rg = await compute_general_rankings(db, cat.id)
             if rg:
                 filas = [["Pos", "Dupla", "PJ", "PG", "Pts"]]

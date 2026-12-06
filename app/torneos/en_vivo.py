@@ -70,7 +70,7 @@ async def _torneo_publico(db: AsyncSession, identificador: str) -> Torneo:
         condicion = Torneo.id == identificador
     except ValueError:
         condicion = Torneo.slug == identificador
-    res = await db.execute(select(Torneo).where(condicion, Torneo.publico == True))  # noqa: E712
+    res = await db.execute(select(Torneo).where(condicion, Torneo.publico == True, Torneo.archivado_en.is_(None)))  # noqa: E712
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_PUBLIC", "Torneo no público o inexistente", {"id": identificador})
