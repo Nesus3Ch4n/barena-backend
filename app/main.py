@@ -37,9 +37,15 @@ app = FastAPI(
 # Middleware
 app.add_middleware(RequestIDMiddleware)
 origins = os.getenv("CORS_ORIGINS", "http://localhost:3000")
+# Dominios propios del frontend que siempre deben poder llamar a la API,
+# aunque CORS_ORIGINS del entorno esté desactualizado.
+_origenes = [o.strip() for o in origins.split(",") if o.strip()]
+for _propio in ("http://localhost:3000", "https://barena-bar.vercel.app"):
+    if _propio not in _origenes:
+        _origenes.append(_propio)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in origins.split(",") if o.strip()],
+    allow_origins=_origenes,
     # Con credenciales, solo orígenes explícitos; el regex amplio se activa solo si se configura.
     allow_origin_regex=os.getenv("CORS_ORIGIN_REGEX") or None,
     allow_credentials=True,
