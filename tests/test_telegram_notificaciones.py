@@ -247,3 +247,34 @@ class TestAvisosPartido:
 class TestMaximosIntentos:
     def test_constante_max_intentos(self):
         assert MAX_INTENTOS == 3
+
+
+class TestCronEndpoint:
+    """El cron externo no usa JWT: exige el secreto compartido."""
+
+    def _request(self, headers):
+        return SimpleNamespace(headers=headers)
+
+    def test_sin_secreto_configurado_falla(self, monkeypatch):
+        monkeypatch.delenv("TELEGRAM_CRON_SECRET", raising=False)
+        from app.notificaciones import router as notif_router
+        from app.shared.errors import AppError
+
+        with pytest.raises(AppError) as exc:
+            asyncio.run(notif_router.procesar_cron(self._request({}), FakeDB([])))
+        assert exc.value.status_code == 503
+
+    def test_secreto_invalido_falla(self, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_CRON_SECRET", "s3creto")
+        from app.notificaciones import router as notif_router
+        from app.shared.errors import Forbidden
+
+        with pytest.raises(Forbidden):
+            asyncio.run(notif_router.procesar_cron(self._request({"x-cron-secret": "malo"}), FakeDB([])))
+
+    def test_secreto_valido_procesa(self, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_CRON_SECRET", "s3creto")
+        from app.notificaciones import router as notif_router
+
+        out = asyncio.run(notif_router.procesar_cron(self._request({"authorization": "Bearer s3creto"}), FakeDB(["true"])))
+        assert out["success"] is True

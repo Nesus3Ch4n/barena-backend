@@ -1,12 +1,7 @@
-import asyncio
-import json
-
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
-
-from app.shared.database import get_db, AsyncSessionLocal
+from app.shared.database import get_db
 from app.shared.security import get_current_user, require_roles
 from app.shared.errors import AppError, NotFound, BadRequest, Forbidden
 from app.notificaciones.models import (
@@ -38,17 +33,9 @@ router = APIRouter(prefix="/notificaciones", tags=["notificaciones"])
 
 
 def _out(n: Notificacion) -> dict:
-    # Las claves originales se conservan; las demás son aditivas.
-    return {
-        "id": n.id, "tipo": n.tipo, "titulo": n.titulo, "cuerpo": n.cuerpo,
-        "partido_id": n.partido_id, "leida": n.leida,
-        "creada_en": n.creada_en.isoformat() if n.creada_en else None,
-        "torneo_id": getattr(n, "torneo_id", None),
-        "entidad_tipo": getattr(n, "entidad_tipo", None),
-        "entidad_id": getattr(n, "entidad_id", None),
-        "metadata": getattr(n, "datos", None) or {},
-        "importante": bool(getattr(n, "importante", False)),
-    }
+    return {"id": n.id, "tipo": n.tipo, "titulo": n.titulo, "cuerpo": n.cuerpo,
+            "partido_id": n.partido_id, "leida": n.leida,
+            "creada_en": n.creada_en.isoformat() if n.creada_en else None}
 
 
 @router.get("", response_model=dict)
@@ -57,54 +44,6 @@ async def mias(user=Depends(get_current_user), db: AsyncSession = Depends(get_db
     items = res.scalars().all()
     res2 = await db.execute(select(func.count()).where(Notificacion.user_id == user.id, Notificacion.leida == False))
     return {"success": True, "data": {"items": [_out(n) for n in items], "no_leidas": res2.scalar() or 0}, "error": None}
-
-
-@router.get("/stream")
-async def stream(request: Request, user=Depends(get_current_user)):
-    """SSE con sondeo corto en servidor. El cliente usa fetch con Authorization."""
-
-    async def generador():
-        vistos = set()
-        primero = True
-        try:
-            for _ in range(90):  # ~3 min; el cliente reconecta automáticamente
-                if await request.is_disconnected():
-                    break
-                async with AsyncSessionLocal() as sesion:
-                    res = await sesion.execute(
-                        select(Notificacion).where(Notificacion.user_id == user.id)
-                        .order_by(Notificacion.creada_en.desc()).limit(20)
-                    )
-                    items = res.scalars().all()
-                if primero:
-                    vistos = {n.id for n in items}
-                    primero = False
-                else:
-                    nuevos = [n for n in items if n.id not in vistos]
-                    vistos = {n.id for n in items}
-                    for n in reversed(nuevos):
-                        yield "event: notificacion\ndata: " + json.dumps(_out(n), ensure_ascii=False) + "\n\n"
-                yield ": ping\n\n"
-                await asyncio.sleep(2)
-        except asyncio.CancelledError:
-            return
-
-    return StreamingResponse(
-        generador(), media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
-    )
-
-
-@router.patch("/leer-todas", response_model=dict)
-async def marcar_todas(user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    res = await db.execute(
-        select(Notificacion).where(Notificacion.user_id == user.id, Notificacion.leida == False)
-    )
-    items = res.scalars().all()
-    for n in items:
-        n.leida = True
-    await db.flush()
-    return {"success": True, "data": {"actualizadas": len(items)}, "error": None}
 
 
 @router.patch("/{notif_id}/leida", response_model=dict)
@@ -119,7 +58,6 @@ async def marcar_leida(notif_id: str, user=Depends(get_current_user), db: AsyncS
 
 
 async def crear_notificacion(db: AsyncSession, user_id: str, tipo: str, titulo: str, cuerpo: str = None, partido_id: str = None) -> None:
-    """Compatibilidad con llamadores antiguos. Código nuevo: usar app.notificaciones.service.emitir."""
     db.add(Notificacion(user_id=user_id, tipo=tipo, titulo=titulo, cuerpo=cuerpo, partido_id=partido_id))
     await db.flush()
 
@@ -284,15 +222,11 @@ async def admin_pendientes(db: AsyncSession = Depends(get_db), limite: int = 100
     return {"success": True, "data": {"items": items}, "error": None}
 
 
-@router.post("/admin/telegram/procesar", response_model=dict, dependencies=[Depends(require_roles("organizador", "super_admin"))])
-async def admin_procesar(request: Request, db: AsyncSession = Depends(get_db)):
-    """Procesa (envía) las notificaciones pendientes cuya hora ya llegó.
-    Está pensado para ser invocado por un cron (Vercel Cron o similar) periódicamente.
-    """
+async def _procesar_pendientes(db: AsyncSession) -> dict:
     if not await _es_activo(db):
-        return {"success": True, "data": {"procesadas": 0, "mensaje": "Notificaciones desactivadas"}, "error": None}
+        return {"procesadas": 0, "mensaje": "Notificaciones desactivadas"}
     if not _token_valido():
-        return {"success": True, "data": {"procesadas": 0, "mensaje": "Bot de Telegram no configurado"}, "error": None}
+        return {"procesadas": 0, "mensaje": "Bot de Telegram no configurado"}
     ahora = datetime.now(timezone.utc)
     pendientes = await obtener_pendientes_para_enviar(db, ahora, limite=200)
     procesadas = 0
@@ -313,7 +247,31 @@ async def admin_procesar(request: Request, db: AsyncSession = Depends(get_db)):
             procesadas += 1
         else:
             falladas += 1
-    return {"success": True, "data": {"procesadas": procesadas, "falladas": falladas, "ahora": ahora.isoformat()}, "error": None}
+    return {"procesadas": procesadas, "falladas": falladas, "ahora": ahora.isoformat()}
+
+
+@router.post("/admin/telegram/procesar", response_model=dict, dependencies=[Depends(require_roles("organizador", "super_admin"))])
+async def admin_procesar(request: Request, db: AsyncSession = Depends(get_db)):
+    """Envío manual desde el panel admin: procesa los avisos cuya hora ya llegó."""
+    return {"success": True, "data": await _procesar_pendientes(db), "error": None}
+
+
+@router.api_route("/telegram/procesar-cron", methods=["GET", "POST"], response_model=dict)
+async def procesar_cron(request: Request, db: AsyncSession = Depends(get_db)):
+    """Entrada para un cron externo (no usa JWT de usuario).
+
+    Exige un secreto compartido en `TELEGRAM_CRON_SECRET`, enviado como
+    `Authorization: Bearer <secreto>` (formato de Vercel Cron con CRON_SECRET)
+    o cabecera `X-Cron-Secret`.
+    """
+    secreto = os.getenv("TELEGRAM_CRON_SECRET")
+    if not secreto:
+        raise AppError(503, "CRON_NO_CONFIGURADO", "TELEGRAM_CRON_SECRET no está configurado en el servidor")
+    auth = request.headers.get("authorization", "")
+    enviado = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-cron-secret", "")
+    if not enviado or not secrets.compare_digest(enviado, secreto):
+        raise Forbidden("Secreto de cron inválido")
+    return {"success": True, "data": await _procesar_pendientes(db), "error": None}
 
 
 @router.post("/admin/telegram/reintentar/{pendiente_id}", response_model=dict, dependencies=[Depends(require_roles("organizador", "super_admin"))])
