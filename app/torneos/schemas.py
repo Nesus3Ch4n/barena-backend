@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, field_validator
-from typing import List, Optional, Any
+from typing import List, Optional, Any, Literal
 from datetime import date, datetime
 
 class CategoriaIn(BaseModel):
@@ -11,7 +11,7 @@ class CategoriaIn(BaseModel):
     puntos_x_set: int = Field(default=21)
     avance_x_grupo: int = Field(default=2, ge=1, le=4)
     clasificacion: str = Field(default="grupos", pattern="^(grupos|ranking_general)$")
-    criterio_clasif: str = Field(default="PG>CS>CP>JL", max_length=200)
+    criterio_clasif: str = Field(default="PG>CP", max_length=200)
     ranking_general_enabled: bool = True
     bracket_tipo: str = Field(default="general", pattern="^(general|diamante|oro|diamante_oro)$")
     diferencia_dos_puntos: bool = True
@@ -86,6 +86,17 @@ class ComunicarIn(BaseModel):
     titulo: str = Field(min_length=2, max_length=120)
     mensaje: str = Field(default="", max_length=2000)
 
+class PuntosClasificacionIn(BaseModel):
+    ganado: int = Field(default=3, ge=0, le=100)
+    empatado: int = Field(default=2, ge=0, le=100)
+    perdido: int = Field(default=1, ge=0, le=100)
+
+
+class ClasificacionIn(BaseModel):
+    criterios: List[Literal["puntos", "sets", "puntos_partido"]] = Field(min_length=1, max_length=3)
+    puntos: PuntosClasificacionIn = Field(default_factory=PuntosClasificacionIn)
+
+
 class VisibilidadUpdate(BaseModel):
     fixture_visible: Optional[bool] = None
     grupos_visible: Optional[bool] = None
@@ -93,6 +104,7 @@ class VisibilidadUpdate(BaseModel):
     stats_visible: Optional[bool] = None
     ranking_visible: Optional[bool] = None
     publico: Optional[bool] = None
+    imagen_url: Optional[str] = Field(default=None, max_length=500)
 
 class TorneoUpdate(BaseModel):
     nombre: Optional[str] = Field(default=None, min_length=2, max_length=120)
@@ -101,6 +113,7 @@ class TorneoUpdate(BaseModel):
     fecha_inicio: Optional[datetime] = None
     fecha_fin: Optional[datetime] = None
     publico: Optional[bool] = None
+    estado: Optional[str] = Field(default=None, pattern="^(borrador|activo|en_curso|finalizado)$")
     deporte_nombre: Optional[str] = Field(default=None, max_length=50)
 
 class RamaUpdate(BaseModel):

@@ -27,6 +27,10 @@ class Torneo(Base):
     publico: Mapped[bool] = mapped_column(Boolean, default=False)
     config_visibilidad: Mapped[dict] = mapped_column(JSON, default=lambda: {"fixture_visible": False, "grupos_visible": False, "posiciones_visible": False, "stats_visible": True, "ranking_visible": False})
     creado_en: Mapped[str] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Soft-delete (migración 019). NULL = torneo activo; NO cambia el CHECK de `estado`.
+    archivado_en: Mapped[str] = mapped_column(DateTime(timezone=True), nullable=True)
+    archivado_por: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    estado_anterior: Mapped[str] = mapped_column(String(20), nullable=True)
 
 class Rama(Base):
     __tablename__ = "ramas"
@@ -51,7 +55,7 @@ class Categoria(Base):
     criterio_emparejamiento: Mapped[str] = mapped_column(String(20), default="directo")
     reglas_partido: Mapped[dict] = mapped_column(JSON, nullable=True)
     clasificacion: Mapped[str] = mapped_column(String(20), default="grupos")
-    criterio_clasif: Mapped[str] = mapped_column(String(200), default="PG>CS>CP>JL")
+    criterio_clasif: Mapped[str] = mapped_column(String(200), default="PG>CP")
     ranking_general_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     bracket_tipo: Mapped[str] = mapped_column(String(20), default="general")
     diferencia_dos_puntos: Mapped[bool] = mapped_column(Boolean, default=True)

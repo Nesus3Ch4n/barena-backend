@@ -8,7 +8,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table,
                                 TableStyle, PageBreak, Flowable)
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.shared.errors import AppError, NotFound, Forbidden
 from app.reportes_pdf.charts import barras, dona, lineas
@@ -205,24 +205,43 @@ def _pdf_perfil_juez(d: dict, uid: str):
 
 async def _pdf_evento(db: AsyncSession, tipo: str, torneo_id: str):
     from app.torneos.service import get_torneo_detail
-    from app.rankings.service import list_rankings_categoria_grupo, list_rankings_general
+    from app.rankings.engine import compute_general_rankings
     det = await get_torneo_detail(db, torneo_id)
     tor = det["torneo"]
     cuerpo: list = []
     _portada(cuerpo, f"INFORME {tipo.upper()} DEL EVENTO", tor.nombre,
              [f"Sede: {tor.sede or '—'} · Ciudad: {tor.ciudad or '—'}",
               f"Estado: {tor.estado} · Público: {'sí' if tor.publico else 'no'}"])
+    # FASE 8: tipo "final" usa `clasificacion_historial` como fuente de verdad
+    # (escrita al finalizar torneo). "parcial" sigue recalculando en vivo.
+    usar_historial = (tipo == "final")
     for rama, cats in det["ramas"]:
         for cat in cats:
             cuerpo.append(Paragraph(f"{rama.tipo} · {cat.nombre}", EST_H2))
-            rg = await list_rankings_general(db, cat.id)
+            if usar_historial:
+                res = await db.execute(
+                    text("""
+                        SELECT h.posicion, e.nombre, h.criterio
+                        FROM clasificacion_historial h
+                        JOIN equipos e ON e.id = h.equipo_id
+                        WHERE h.torneo_id = :tid AND h.categoria_id = :cid
+                        ORDER BY h.posicion ASC
+                    """),
+                    {"tid": torneo_id, "cid": cat.id},
+                )
+                filas_hist = res.all()
+                if filas_hist:
+                    filas = [["Pos", "Atleta/Equipo", "Criterio", "Registrado"]]
+                    for pos, nombre, crit, reg in filas_hist:
+                        filas.append([pos, (nombre or "Equipo")[:40], crit or "—", (str(reg)[:16] if reg else "—")])
+                    cuerpo.append(_tabla(filas, [40, 180, 100, 100]))
+                    continue
+                # Fallback: torneo finalizado antes de 019 → recalcular en vivo.
+            rg = await compute_general_rankings(db, cat.id)
             if rg:
-                from app.equipos.models import Equipo
-                res_eq = await db.execute(select(Equipo).where(Equipo.id.in_([r.equipo_id for r in rg])))
-                _noms = {e.id: e.nombre for e in res_eq.scalars().all()}
                 filas = [["Pos", "Dupla", "PJ", "PG", "Pts"]]
                 for r in rg[:16]:
-                    filas.append([r.posicion, (_noms.get(r.equipo_id, "Equipo"))[:34], r.pj, r.pg, r.pts])
+                    filas.append([r["posicion"], (r["equipo_nombre"] or "Equipo")[:34], r["pj"], r["pg"], r["pts"]])
                 cuerpo.append(_tabla(filas, [40, 220, 40, 40, 40]))
             else:
                 cuerpo.append(Paragraph("Sin clasificación todavía.", EST_TXT))

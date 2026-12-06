@@ -1,5 +1,7 @@
 import re
 import uuid
+import unicodedata
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, insert, func
 from sqlalchemy.exc import IntegrityError
@@ -7,11 +9,14 @@ from sqlalchemy.orm import selectinload
 from app.torneos.models import Torneo, Rama, Categoria, Deporte
 from app.torneos.schemas import TorneoCreate, VisibilidadUpdate
 from app.equipos.models import Equipo
-from app.shared.errors import AppError, NotFound, Forbidden
+from app.partidos.models import Partido
+from app.shared.errors import AppError, NotFound
 from app.auth.models import user_roles
 
 def slugify(text: str) -> str:
-    slug = re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')
+    # Translitera acentos (Relámpago -> relampago) antes de limpiar.
+    plano = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('ascii')
+    slug = re.sub(r'[^a-z0-9]+', '-', plano.lower()).strip('-')
     return slug[:100] or str(uuid.uuid4())[:8]
 
 async def ensure_organizador_role(db: AsyncSession, user_id: str):
@@ -115,6 +120,9 @@ async def get_torneo_detail(db: AsyncSession, torneo_id: str, current_user_id: s
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
+    # archivado = fuera de todas las vistas; solo se recupera vía POST /restaurar.
+    if torneo.archivado_en is not None:
+        raise NotFound("TORNEO_ARCHIVADO", "Torneo eliminado", {"id": torneo_id})
     # visibility check: if not public and not owner/super_admin, forbid
     # For GET detail we allow if torneo.publico or owner; raw check done in router
 
@@ -131,11 +139,81 @@ async def get_torneo_detail(db: AsyncSession, torneo_id: str, current_user_id: s
 
 async def list_torneos(db: AsyncSession, user_id: str, is_super: bool, is_org: bool = False):
     from sqlalchemy import or_
-    if is_super or is_org:
-        res = await db.execute(select(Torneo).order_by(Torneo.creado_en.desc()))
+    # shortcut: is_org se ignora; el rol global no implica ser dueño de todos los torneos.
+    activos = Torneo.archivado_en.is_(None)
+    if is_super:
+        res = await db.execute(select(Torneo).where(activos).order_by(Torneo.creado_en.desc()))
     else:
-        res = await db.execute(select(Torneo).where(or_(Torneo.organizador_id == user_id, Torneo.publico == True)).order_by(Torneo.creado_en.desc()))
+        res = await db.execute(select(Torneo).where(activos, or_(Torneo.organizador_id == user_id, Torneo.publico == True)).order_by(Torneo.creado_en.desc()))
     return res.scalars().all()
+
+
+async def list_mis_torneos(db: AsyncSession, user_id: str | None):
+    """Torneos propios con contadores reales para el perfil del organizador.
+
+    user_id=None se usa para super_admin y devuelve todos los torneos.
+    """
+    categorias = (
+        select(func.count(Categoria.id))
+        .join(Rama, Categoria.rama_id == Rama.id)
+        .where(Rama.torneo_id == Torneo.id)
+        .correlate(Torneo)
+        .scalar_subquery()
+    )
+    equipos = (
+        select(func.count(Equipo.id))
+        .join(Categoria, Equipo.categoria_id == Categoria.id)
+        .join(Rama, Categoria.rama_id == Rama.id)
+        .where(Rama.torneo_id == Torneo.id)
+        .correlate(Torneo)
+        .scalar_subquery()
+    )
+    partidos = (
+        select(func.count(Partido.id))
+        .join(Categoria, Partido.categoria_id == Categoria.id)
+        .join(Rama, Categoria.rama_id == Rama.id)
+        .where(Rama.torneo_id == Torneo.id)
+        .correlate(Torneo)
+        .scalar_subquery()
+    )
+    finalizados = (
+        select(func.count(Partido.id))
+        .join(Categoria, Partido.categoria_id == Categoria.id)
+        .join(Rama, Categoria.rama_id == Rama.id)
+        .where(Rama.torneo_id == Torneo.id, Partido.estado == "finalizado")
+        .correlate(Torneo)
+        .scalar_subquery()
+    )
+    consulta = select(
+        Torneo,
+        categorias.label("categorias"),
+        equipos.label("equipos"),
+        partidos.label("partidos"),
+        finalizados.label("partidos_finalizados"),
+    )
+    if user_id:
+        consulta = consulta.where(Torneo.organizador_id == user_id)
+    res = await db.execute(consulta.order_by(Torneo.creado_en.desc()))
+    out = []
+    for torneo, n_cat, n_eq, n_par, n_fin in res.all():
+        out.append({
+            "id": torneo.id,
+            "nombre": torneo.nombre,
+            "slug": torneo.slug,
+            "estado": torneo.estado,
+            "publico": torneo.publico,
+            "archivado_en": torneo.archivado_en.isoformat() if torneo.archivado_en else None,
+            "ciudad": torneo.ciudad,
+            "sede": torneo.sede,
+            "fecha_inicio": torneo.fecha_inicio.isoformat() if torneo.fecha_inicio else None,
+            "fecha_fin": torneo.fecha_fin.isoformat() if torneo.fecha_fin else None,
+            "imagen_url": (torneo.config_visibilidad or {}).get("imagen_url"),
+            "categorias": n_cat or 0,
+            "equipos": n_eq or 0,
+            "partidos": n_par or 0,
+            "partidos_finalizados": n_fin or 0,
+        })
+    return out
 
 async def update_visibilidad(db: AsyncSession, torneo_id: str, data: VisibilidadUpdate) -> Torneo:
     res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
@@ -189,13 +267,15 @@ async def update_torneo(db: AsyncSession, torneo_id: str, data) -> Torneo:
         torneo.fecha_fin = upd["fecha_fin"]
     if "publico" in upd and upd["publico"] is not None:
         torneo.publico = upd["publico"]
+    if "estado" in upd and upd["estado"]:
+        torneo.estado = "activo" if upd["estado"] == "en_curso" else upd["estado"]
     if "deporte_nombre" in upd and upd["deporte_nombre"]:
         torneo.deporte_id = await get_deporte_id(db, None, upd["deporte_nombre"])
     await db.flush()
     return torneo
 
 async def get_public_by_slug(db: AsyncSession, slug: str):
-    res = await db.execute(select(Torneo).where(Torneo.slug == slug, Torneo.publico == True))
+    res = await db.execute(select(Torneo).where(Torneo.slug == slug, Torneo.publico == True, Torneo.archivado_en.is_(None)))
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_PUBLIC", "Torneo no es público o no existe", {"slug": slug})
@@ -203,7 +283,7 @@ async def get_public_by_slug(db: AsyncSession, slug: str):
 
 
 async def get_torneo_publico(db: AsyncSession, torneo_id: str) -> Torneo:
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id, Torneo.archivado_en.is_(None)))
     torneo = res.scalar_one_or_none()
     if not torneo or not torneo.publico:
         raise NotFound("TORNEO_NOT_PUBLIC", "Torneo no es público o no existe", {"id": torneo_id})
@@ -217,7 +297,7 @@ def visibilidad(torneo: Torneo) -> dict:
 def requiere_visibilidad(torneo: Torneo, *claves: str) -> None:
     vis = visibilidad(torneo)
     if not any(vis.get(k) for k in claves):
-        raise Forbidden("CONTENIDO_NO_PUBLICADO", "El organizador no ha publicado esta sección", {"requiere": list(claves)})
+        raise AppError(403, "CONTENIDO_NO_PUBLICADO", "El organizador no ha publicado esta sección", {"requiere": list(claves)})
 
 async def _tabla_jueces_ok(db: AsyncSession) -> bool:
     from sqlalchemy import text as _text
@@ -225,11 +305,12 @@ async def _tabla_jueces_ok(db: AsyncSession) -> bool:
     return bool(res.scalar_one_or_none())
 
 async def _torneo_para_jueces(db: AsyncSession, torneo_id: str, user_id: str, is_super: bool, is_org: bool = False):
-    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id, Torneo.archivado_en.is_(None)))
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
-    if torneo.organizador_id != user_id and not is_super and not is_org:
+    # shortcut: is_org se ignora; el rol global no implica ser dueño de este torneo.
+    if torneo.organizador_id != user_id and not is_super:
         raise AppError(403, "FORBIDDEN", "No eres organizador de este torneo")
     if not await _tabla_jueces_ok(db):
         raise AppError(409, "MIGRACION_PENDIENTE", "Aplica la migración 015 para gestionar jueces")
@@ -361,16 +442,71 @@ async def desvincular_juez(db: AsyncSession, torneo_id: str, target_id: str, use
     await db.flush()
     return {"user_id": target_id, "vinculado": False}
 
-async def delete_torneo(db: AsyncSession, torneo_id: str):
+async def delete_torneo(db: AsyncSession, torneo_id: str, user_id: str | None = None):
+    """Soft-delete: marca `archivado_en` y conserva todo el dato deportivo.
+
+    Antes era un borrado físico en cascada (partido_eventos, estadisticas y
+    clasificacion_congelada se perdían sin copia).
+    """
     res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
     torneo = res.scalar_one_or_none()
     if not torneo:
         raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
-    await db.delete(torneo)
+    if torneo.archivado_en is not None:
+        return torneo  # idempotente: ya estaba archivado
+    from app.shared.audit import registrar_auditoria
+    torneo.estado_anterior = torneo.estado
+    torneo.archivado_en = datetime.now(timezone.utc)
+    torneo.archivado_por = user_id
     await db.flush()
+    await registrar_auditoria(db, user_id, "DELETE", "torneo", torneo.id, {
+        "torneo_id": torneo.id,
+        "nombre": torneo.nombre,
+        "estado_anterior": torneo.estado_anterior,
+        "estado_posterior": "archivado",
+    })
+    return torneo
+
+
+async def restaurar_torneo(db: AsyncSession, torneo_id: str, user_id: str | None = None) -> Torneo:
+    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+    torneo = res.scalar_one_or_none()
+    if not torneo:
+        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
+    if torneo.archivado_en is None:
+        return torneo  # idempotente: no estaba archivado
+    from app.shared.audit import registrar_auditoria
+    estado_anterior = torneo.estado_anterior or "archivado"
+    torneo.archivado_en = None
+    torneo.archivado_por = None
+    torneo.estado_anterior = None
+    await db.flush()
+    await registrar_auditoria(db, user_id, "UPDATE", "torneo", torneo.id, {
+        "torneo_id": torneo.id,
+        "nombre": torneo.nombre,
+        "estado_anterior": estado_anterior,
+        "estado_posterior": torneo.estado,
+    })
+    return torneo
+
+def _estado_publico(torneo: Torneo, total: int = 0, finalizados: int = 0, en_juego: int = 0) -> str:
+    """Estado que ve el público. La DB solo guarda borrador/activo/finalizado;
+    aquí se deriva en vivo para no depender de que alguien lo cambie a mano."""
+    if torneo.estado == "finalizado":
+        return "finalizado"
+    hoy = (datetime.now(timezone.utc) - timedelta(hours=5)).date()
+    ini = torneo.fecha_inicio.date() if torneo.fecha_inicio else None
+    fin = torneo.fecha_fin.date() if torneo.fecha_fin else None
+    if fin and total > 0 and hoy > fin:
+        return "finalizado"
+    if en_juego > 0 or (total > 0 and finalizados > 0):
+        return "activo"
+    if ini and fin and total > 0 and ini <= hoy <= fin:
+        return "activo"
+    return torneo.estado
 
 async def list_torneos_publicos(db: AsyncSession):
-    res = await db.execute(select(Torneo).where(Torneo.publico == True).order_by(Torneo.creado_en.desc()))
+    res = await db.execute(select(Torneo).where(Torneo.publico == True, Torneo.archivado_en.is_(None)).order_by(Torneo.creado_en.desc()))
     torneos = res.scalars().all()
     ids = [t.id for t in torneos]
     if not ids:
@@ -391,12 +527,26 @@ async def list_torneos_publicos(db: AsyncSession):
     for torneo_id, tipo, nombre in ramas:
         cats_by_torneo.setdefault(torneo_id, []).append({"tipo": tipo, "nombre": nombre})
     equipos_by_torneo = {tid: count for tid, count in equipos}
+    partidos_stats = (await db.execute(
+        select(
+            Rama.torneo_id,
+            func.count(Partido.id),
+            func.count(Partido.id).filter(Partido.estado == "finalizado"),
+            func.count(Partido.id).filter(Partido.estado == "en_juego"),
+        )
+        .join(Categoria, Partido.categoria_id == Categoria.id)
+        .join(Rama, Categoria.rama_id == Rama.id)
+        .where(Rama.torneo_id.in_(ids))
+        .group_by(Rama.torneo_id)
+    )).all()
+    stats_by_torneo = {tid: (total, fin, enj) for tid, total, fin, enj in partidos_stats}
     return [{
         "id": t.id, "nombre": t.nombre, "slug": t.slug,
         "ciudad": t.ciudad, "sede": t.sede,
         "fecha_inicio": str(t.fecha_inicio) if t.fecha_inicio else None,
         "fecha_fin": str(t.fecha_fin) if t.fecha_fin else None,
-        "estado": t.estado, "publico": t.publico,
+        "estado": _estado_publico(t, *stats_by_torneo.get(t.id, (0, 0, 0))), "publico": t.publico,
+        "imagen_url": (t.config_visibilidad or {}).get("imagen_url"),
         "categorias": cats_by_torneo.get(t.id, []),
         "equipos": equipos_by_torneo.get(t.id, 0),
     } for t in torneos]
@@ -487,6 +637,15 @@ async def update_categoria(db: AsyncSession, categoria_id: str, data) -> Categor
             else:
                 setattr(cat, k, v)
     await db.flush()
+    if "criterio_clasif" in upd and upd.get("criterio_clasif"):
+        # Recalcular posiciones con el nuevo criterio (sin cociente de sets por defecto).
+        from sqlalchemy import text as _text
+        from app.torneos.models import Grupo
+        res_grupos = await db.execute(select(Grupo).where(Grupo.categoria_id == categoria_id))
+        for grupo in res_grupos.scalars().all():
+            await db.execute(_text("SELECT fn_recalc_rankings_grupo(:gid)"), {"gid": grupo.id})
+        await db.execute(_text("SELECT fn_recalc_rankings_general(:cid)"), {"cid": categoria_id})
+        await db.flush()
     if reglas is not None:
         from sqlalchemy import text as _text
         ex = await db.execute(_text("SELECT 1 FROM information_schema.columns WHERE table_name='categorias' AND column_name='reglas_partido'"))

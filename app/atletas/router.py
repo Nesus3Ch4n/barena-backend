@@ -11,7 +11,7 @@ async def mias(user=Depends(get_current_user), db: AsyncSession = Depends(get_db
     return {"success": True, "data": await mis_duplas(db, user.id), "error": None}
 
 @router.get("/buscar", response_model=dict)
-async def buscar(q: str = "", user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def buscar(q: str = "", user=Depends(require_roles("organizador", "super_admin")), db: AsyncSession = Depends(get_db)):
     if not q.strip() or len(q.strip()) < 2:
         return {"success": True, "data": [], "error": None}
     return {"success": True, "data": await buscar_atletas(db, q), "error": None}
@@ -32,7 +32,8 @@ def _validate_uuid(value: str):
 async def detalle(atleta_id: str, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(atleta_id)
     atleta = await get_atleta(db, atleta_id)
-    return {"success": True, "data": {"id": atleta.id, "nombre_completo": atleta.nombre_completo, "posicion": atleta.posicion, "equipo_id": atleta.equipo_id, "codigo_reclamo": atleta.codigo_reclamo}, "error": None}
+    # codigo_reclamo permite reclamar la dupla: solo se entrega por /por-codigo a staff.
+    return {"success": True, "data": {"id": atleta.id, "nombre_completo": atleta.nombre_completo, "posicion": atleta.posicion, "equipo_id": atleta.equipo_id}, "error": None}
 
 @router.get("/equipo/{equipo_id}", response_model=dict)
 async def por_equipo(equipo_id: str, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
