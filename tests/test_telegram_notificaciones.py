@@ -52,6 +52,7 @@ from app.notificaciones.telegram_service import (
     marcar_enviada,
     programar_avisos_para_partido,
     cancelar_avisos_partido,
+    obtener_chat_por_token,
     _evento_id,
     _mensaje_partido,
     MAX_INTENTOS,
@@ -218,6 +219,30 @@ class TestVinculacion:
         integ.chat_id = 0
         assert integ.notificaciones_activas is False
         assert integ.chat_id == 0
+
+    @pytest.mark.asyncio
+    async def test_obtener_chat_por_token(self):
+        with patch("app.notificaciones.telegram_service.httpx.AsyncClient") as mc:
+            instancia = mc.return_value.__aenter__.return_value
+            resp = AsyncMock()
+            resp.is_success = True
+            resp.json = lambda: {"result": [
+                {"message": {"text": "/start OTRO", "chat": {"id": 1}}},
+                {"message": {"text": "/start tok123", "chat": {"id": 42, "username": "juan", "first_name": "Juan"}}},
+            ]}
+            instancia.get = AsyncMock(return_value=resp)
+            chat = await obtener_chat_por_token("TOKEN", "tok123")
+        assert chat == {"chat_id": 42, "username": "juan", "nombre": "Juan"}
+
+    @pytest.mark.asyncio
+    async def test_obtener_chat_sin_coincidencia(self):
+        with patch("app.notificaciones.telegram_service.httpx.AsyncClient") as mc:
+            instancia = mc.return_value.__aenter__.return_value
+            resp = AsyncMock()
+            resp.is_success = True
+            resp.json = lambda: {"result": []}
+            instancia.get = AsyncMock(return_value=resp)
+            assert await obtener_chat_por_token("TOKEN", "tok123") is None
 
 
 class TestAvisosPartido:

@@ -25,6 +25,7 @@ from app.notificaciones.telegram_service import (
     enviar_mensaje_telegram,
     cancelar_pendientes_por_evento,
     obtener_pendientes_fallidas,
+    obtener_chat_por_token,
     _es_activo,
     _anticipacion,
 )
@@ -147,6 +148,30 @@ async def telegram_validar(body: ValidarVinculacionIn, user=Depends(get_current_
     integ.vinculado_en = datetime.now(timezone.utc)
     await db.flush()
     return {"success": True, "data": {"vinculado": True, "chat_id": body.chat_id}, "error": None}
+
+
+@router.post("/telegram/auto-vincular", response_model=dict)
+async def telegram_auto_vincular(user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Vincula el chat que envió el token al bot, leyendo las actualizaciones de Telegram."""
+    if not _token_valido():
+        raise AppError(503, "TELEGRAM_NO_CONFIGURADO", "El bot de Telegram no está configurado en el servidor")
+    res = await db.execute(select(TelegramIntegracion).where(TelegramIntegracion.user_id == user.id))
+    integ = res.scalar_one_or_none()
+    if not integ or not integ.token_vinculacion or integ.token_usado:
+        raise BadRequest("SIN_TOKEN_PENDIENTE", "Genera primero un enlace de vinculación")
+    if integ.token_expira_en and integ.token_expira_en < datetime.now(timezone.utc):
+        raise BadRequest("TOKEN_EXPIRADO", "El token de vinculación expiró")
+    chat = await obtener_chat_por_token(BOT_TOKEN, integ.token_vinculacion)
+    if not chat:
+        raise BadRequest("CHAT_NO_ENCONTRADO", "No encontramos el código en el bot. Envíalo al bot y reintenta.")
+    integ.chat_id = chat["chat_id"]
+    integ.username_telegram = chat.get("username")
+    integ.nombre_telegram = chat.get("nombre")
+    integ.token_usado = True
+    integ.token_expira_en = None
+    integ.vinculado_en = datetime.now(timezone.utc)
+    await db.flush()
+    return {"success": True, "data": {"vinculado": True, "chat_id": integ.chat_id}, "error": None}
 
 
 @router.post("/telegram/desvincular", response_model=dict)

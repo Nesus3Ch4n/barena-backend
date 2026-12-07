@@ -383,3 +383,32 @@ async def cancelar_avisos_partido(db: AsyncSession, partido_id: str) -> int:
     await db.flush()
     return len(items)
 
+
+async def obtener_chat_por_token(token_bot: str, token_vinculacion: str) -> dict | None:
+    """Busca en las actualizaciones del bot el chat que envió el token de vinculación.
+
+    Devuelve {chat_id, username, nombre} o None. No consume las actualizaciones
+    (sin offset), así que reintentar es seguro.
+    """
+    url = TELEGRAM_API_BASE.format(token=token_bot) + "/getUpdates"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url)
+        if not resp.is_success:
+            return None
+        for upd in resp.json().get("result", []):
+            msg = upd.get("message") or upd.get("edited_message") or {}
+            texto = (msg.get("text") or "").strip()
+            chat = msg.get("chat") or {}
+            if not texto or not chat.get("id"):
+                continue
+            if texto == token_vinculacion or texto == f"/start {token_vinculacion}":
+                return {
+                    "chat_id": chat["id"],
+                    "username": chat.get("username"),
+                    "nombre": chat.get("first_name") or chat.get("title"),
+                }
+    except Exception:  # noqa: BLE001 - Telegram caído no debe romper la vinculación
+        return None
+    return None
+
