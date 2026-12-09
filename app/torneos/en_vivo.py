@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -28,6 +29,8 @@ from app.rankings.engine import (
 from app.shared.errors import NotFound
 from app.torneos.models import Categoria, Grupo, Rama, Torneo
 from app.torneos.service import _estado_publico, visibilidad
+
+logger = logging.getLogger(__name__)
 
 SANCIONES = {
     "tarjeta_amarilla": "Tarjeta amarilla",
@@ -216,6 +219,50 @@ def _partido_card(
     }
 
 
+def _snap_publico(snap: dict) -> dict:
+    """Recorta el snapshot interno a los campos que puede ver el público."""
+    partido = snap.get("partido") or {}
+    equipos = snap.get("equipos") or {}
+    atletas = snap.get("atletas") or {}
+    return {
+        "partido": {
+            "id": partido.get("id"),
+            "estado": partido.get("estado"),
+            "equipo_local_id": partido.get("equipo_local_id"),
+            "equipo_visit_id": partido.get("equipo_visit_id"),
+            "ganador_id": partido.get("ganador_id"),
+        },
+        "equipos": {
+            eid: {"id": eid, "nombre": (equipo or {}).get("nombre")}
+            for eid, equipo in equipos.items()
+        },
+        "atletas": {
+            aid: {
+                "id": aid,
+                "nombre_completo": (atleta or {}).get("nombre_completo"),
+                "equipo_id": (atleta or {}).get("equipo_id"),
+            }
+            for aid, atleta in atletas.items()
+        },
+        "sets": [
+            {
+                "numero_set": s.get("numero_set"),
+                "pts_local": s.get("pts_local"),
+                "pts_visitante": s.get("pts_visitante"),
+                "ganador_id": s.get("ganador_id"),
+            }
+            for s in (snap.get("sets") or [])
+        ],
+        "current_set": snap.get("current_set") or 1,
+        "set_target": snap.get("set_target"),
+        "score": snap.get("score") or {"local": 0, "visitante": 0},
+        "sets_ganados": snap.get("sets_ganados") or {"local": 0, "visitante": 0},
+        "saque": snap.get("saque") or {"lado": None, "atleta_id": None},
+        "iniciado_en": snap.get("iniciado_en"),
+        "finalizado_en": snap.get("finalizado_en"),
+    }
+
+
 async def get_centro_en_vivo(db: AsyncSession, identificador: str) -> dict:
     torneo = await _torneo_publico(db, identificador)
     vis = visibilidad(torneo)
@@ -307,10 +354,14 @@ async def get_centro_en_vivo(db: AsyncSession, identificador: str) -> dict:
 
     en_vivo = []
     for p in activos:
+        snapshot_error = False
         try:
             snap = await live_snapshot(db, p["id"])
         except Exception:
-            # Un partido en juego sin snapshot válido no debe tumbar el tablero.
+            # Un partido en juego sin snapshot válido no debe tumbar el tablero,
+            # pero el cliente debe saber que el marcador no está disponible.
+            logger.exception("No se pudo generar el snapshot público del partido %s", p["id"])
+            snapshot_error = True
             snap = {
                 "partido": {"id": p["id"], "estado": p.get("estado"), "equipo_local_id": p.get("local"), "equipo_visit_id": p.get("visit")},
                 "equipos": {k: {"id": k, "nombre": nombres.get(k, "Por definir")} for k in (p.get("local"), p.get("visit")) if k},
@@ -322,8 +373,8 @@ async def get_centro_en_vivo(db: AsyncSession, identificador: str) -> dict:
         detalles = _detalle_eventos(eventos_por.get(p["id"], []), snap, ahora)
         cat = categorias.get(p["categoria_id"]) or {}
         grupo = grupos.get(p.get("grupo_id")) or {}
-        en_vivo.append({
-            **snap,
+        publico = _snap_publico(snap)
+        publico.update({
             "numero": numero[p["id"]],
             "categoria_id": p["categoria_id"],
             "categoria_nombre": cat.get("nombre"),
@@ -339,6 +390,9 @@ async def get_centro_en_vivo(db: AsyncSession, identificador: str) -> dict:
             "tiempo_activo": detalles["tiempo_activo"],
             "tiempos_usados": detalles["tiempos_usados"],
         })
+        if snapshot_error:
+            publico["snapshot_error"] = True
+        en_vivo.append(publico)
 
     # ---- Próximos ----
     pendientes = [p for p in partidos if p.get("estado") == "pendiente"]
@@ -436,10 +490,12 @@ async def get_centro_en_vivo(db: AsyncSession, identificador: str) -> dict:
                     "sanciones": r["sanciones"],
                 })
         # Cada categoría conserva el orden oficial de su ranking general; no se
-        # mezclan categorías con una fórmula nueva.
+        # mezclan categorías con una fórmula nueva. `posicion` repite la posición
+        # oficial de la categoría para que ningún consumidor asuma un ranking
+        # global inexistente entre categorías.
         ranking.sort(key=lambda x: ((x["categoria_nombre"] or "").lower(), x["posicion_categoria"] or 0, x["equipo_nombre"].lower()))
-        for i, row in enumerate(ranking, start=1):
-            row["posicion"] = i
+        for row in ranking:
+            row["posicion"] = row["posicion_categoria"]
 
     canchas = sorted({(p.get("cancha") or "").strip() for p in vivos if (p.get("cancha") or "").strip()}, key=str.lower)
     finalizados_n = len(finalizados)
@@ -469,7 +525,11 @@ async def get_centro_en_vivo(db: AsyncSession, identificador: str) -> dict:
         pid: [[e.id, e.seq, e.tipo, bool(e.revocado)] for e in evs]
         for pid, evs in eventos_por.items()
     }
-    version = hashlib.md5(json.dumps([huella, eventos_huella], sort_keys=True, default=str).encode()).hexdigest()[:12]
+    version = hashlib.md5(json.dumps([
+        torneo.id, torneo.nombre, torneo.sede, torneo.ciudad, estado, vis,
+        _iso(torneo.fecha_inicio), _iso(torneo.fecha_fin),
+        huella, eventos_huella, tablas, ranking,
+    ], sort_keys=True, default=str).encode()).hexdigest()[:12]
 
     return {
         "torneo": {
