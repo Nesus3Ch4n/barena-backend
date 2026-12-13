@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.shared.database import get_db
-from app.shared.security import get_current_user
+from app.shared.security import get_current_user, get_optional_user
 from app.shared.errors import AppError, NotFound, Forbidden, BadRequest
 from app.torneos.schemas import CategoriaIn, CategoriaUpdate, RamaIn, RamaUpdate, TorneoCreate, TorneoUpdate, VisibilidadUpdate, JuezVincularIn, JuezRolIn, ComunicarIn, ClasificacionIn
 from app.torneos.service import create_categoria, create_rama, delete_categoria, delete_rama, create_torneo, delete_torneo, restaurar_torneo, get_torneo_detail, list_torneos, list_torneos_publicos, list_mis_torneos, update_categoria, update_rama, update_torneo, update_visibilidad, get_public_by_slug, get_torneo_publico, requiere_visibilidad, listar_jueces, vincular_juez, desvincular_juez, asignar_rol_juez, buscar_usuarios_jueces, get_tablero, list_amonestaciones_torneo, get_inscripciones, get_deportistas, comunicar
@@ -328,11 +328,15 @@ async def equipos_public_torneo(torneo_id: str, categoria_id: str = None, db: As
 
 
 @public_router.get("/torneos/{torneo_id}/partidos", response_model=dict)
-async def partidos_public_torneo(torneo_id: str, categoria_id: str = None, grupo_id: str = None, fase: str = None, bracket_tipo: str = None, db: AsyncSession = Depends(get_db)):
+async def partidos_public_torneo(torneo_id: str, categoria_id: str = None, grupo_id: str = None, fase: str = None, bracket_tipo: str = None, user=Depends(get_optional_user), db: AsyncSession = Depends(get_db)):
+    """Partidos públicos. Sin sesión, las fases eliminatorias viajan
+    filtradas para que el bracket solo sea visible con sesión iniciada."""
     _validate_uuid(torneo_id, "torneo_id")
     torneo = await get_torneo_publico(db, torneo_id)
     requiere_visibilidad(torneo, "fixture_visible")
     data = await list_partidos_detalle(db, torneo_id, categoria_id, grupo_id, fase, bracket_tipo)
+    if user is None:
+        data = [p for p in data if (p.get("fase") if isinstance(p, dict) else getattr(p, "fase", None)) == "grupos"]
     return {"success": True, "data": data, "error": None}
 
 
