@@ -80,8 +80,20 @@ async def torneo_rankings(torneo_id: str, request: Request, user=Depends(get_opt
 
 
 @global_router.get("", response_model=dict)
-async def global_public_ranking(db: AsyncSession = Depends(get_db)):
+async def global_public_ranking(user=Depends(get_optional_user), db: AsyncSession = Depends(get_db)):
+    """Ranking global público. Sin sesión, el top 10 viaja enmascarado
+    (sin nombres, puntos, ciudades ni IDs) para que no sea visible
+    en la red ni en la consola del navegador."""
     data = await global_ranking(db)
+    if user is None:
+        data = [
+            {**row, "equipo_id": None, "nombre": None, "ciudad": None,
+             "pts": None, "torneos": None, "bloqueado": True}
+            if row["posicion"] <= 10 else {**row, "bloqueado": False}
+            for row in data
+        ]
+    else:
+        data = [{**row, "bloqueado": False} for row in data]
     return {"success": True, "data": data, "error": None}
 
 
