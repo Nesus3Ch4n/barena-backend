@@ -179,7 +179,11 @@ async def actualizar_torneo(torneo_id: str, body: TorneoUpdate, request: Request
 async def eliminar_torneo(torneo_id: str, request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _validate_uuid(torneo_id, "torneo_id")
     is_super = "super_admin" in getattr(request.state, "roles", [])
-    await _torneo_admin(db, torneo_id, user.id, is_super)
+    if not is_super:
+        raise Forbidden("Solo un super administrador puede eliminar torneos")
+    res = await db.execute(select(Torneo).where(Torneo.id == torneo_id))
+    if not res.scalar_one_or_none():
+        raise NotFound("TORNEO_NOT_FOUND", "Torneo no existe", {"id": torneo_id})
     torneo = await delete_torneo(db, torneo_id, user.id)
     return {"success": True, "data": {"deleted": True, "archivado_en": torneo.archivado_en.isoformat() if torneo.archivado_en else None}, "error": None}
 
