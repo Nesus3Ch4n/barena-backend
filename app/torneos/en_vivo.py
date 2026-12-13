@@ -65,6 +65,14 @@ def _rama_label(rama: Rama) -> str:
     return rama.nombre_custom or {"masc": "Masculino", "fem": "Femenino", "mixto": "Mixto"}.get(rama.tipo, rama.tipo)
 
 
+# Caché corta en memoria para el centro en vivo (endpoint público muy
+# consultado por polling). La respuesta es idéntica para todos los
+# espectadores, así que compartirla unos segundos recorta DB y CPU sin
+# afectar la frescura visible (el cliente hace polling cada 12s).
+_CENTRO_TTL_SEG = 6.0
+_CENTRO_CACHE: dict[str, tuple[float, dict]] = {}
+
+
 async def _torneo_publico(db: AsyncSession, identificador: str) -> Torneo:
     """Acepta UUID o slug. Solo devuelve torneos publicados."""
     identificador = (identificador or "").strip()
@@ -264,7 +272,27 @@ def _snap_publico(snap: dict) -> dict:
 
 
 async def get_centro_en_vivo(db: AsyncSession, identificador: str) -> dict:
+    import time as _time
+
     torneo = await _torneo_publico(db, identificador)
+    clave = str(torneo.id)
+    ahora_cache = _time.monotonic()
+    hit = _CENTRO_CACHE.get(clave)
+    if hit and (ahora_cache - hit[0]) < _CENTRO_TTL_SEG:
+        return hit[1]
+    datos = await _get_centro_en_vivo(db, torneo)
+    # Guarda una copia para no exponer el mismo dict mutable entre requests.
+    import copy as _copy
+    _CENTRO_CACHE[clave] = (ahora_cache, _copy.deepcopy(datos))
+    # Evita crecimiento sin cota si hay miles de torneos distintos.
+    if len(_CENTRO_CACHE) > 200:
+        viejas = sorted(_CENTRO_CACHE.items(), key=lambda kv: kv[1][0])[:50]
+        for k, _ in viejas:
+            _CENTRO_CACHE.pop(k, None)
+    return datos
+
+
+async def _get_centro_en_vivo(db: AsyncSession, torneo: Torneo) -> dict:
     vis = visibilidad(torneo)
     ver_fixture = bool(vis.get("fixture_visible"))
     ver_posiciones = bool(vis.get("posiciones_visible") or vis.get("ranking_visible"))
